@@ -1,6 +1,9 @@
 // Panneau d'Administration Complet L-Marchande / PR.SOCIAL
 Router.register('admin', async (app) => {
-  const u = API.user || {};
+  let u = API.user || {};
+  if (u.role !== 'admin' && typeof API.refreshMe === 'function') {
+    try { u = (await API.refreshMe()) || {}; } catch (_) {}
+  }
   if (u.role !== 'admin') {
     Router.navigate('/dashboard');
     return;

@@ -790,7 +790,7 @@ def serve_spa(full_path: str, request: Request):
             raise HTTPException(status_code=403, detail="Accès administrateur requis.")
         app_file = os.path.join(FRONTEND_DIR, "app.html")
         if os.path.exists(app_file):
-            return FileResponse(app_file)
+            return FileResponse(app_file, headers={"Cache-Control": "no-store"})
 
     # Routes applicatives protégées côté serveur
     if clean in AUTH_PAGE_ROUTES:
@@ -798,12 +798,12 @@ def serve_spa(full_path: str, request: Request):
             return RedirectResponse(url=f"/login?next=/{clean}", status_code=302)
         app_file = os.path.join(FRONTEND_DIR, "app.html")
         if os.path.exists(app_file):
-            return FileResponse(app_file)
+            return FileResponse(app_file, headers={"Cache-Control": "no-store"})
 
     # Routes publiques connues (guides, faq, verify-email, etc.)
     if clean in PUBLIC_SPA_ROUTES:
         app_file = os.path.join(FRONTEND_DIR, "app.html")
         if os.path.exists(app_file):
-            return FileResponse(app_file)
+            return FileResponse(app_file, headers={"Cache-Control": "no-store"})
 
     raise HTTPException(status_code=404, detail="Page introuvable.")
