@@ -113,7 +113,7 @@ def get_provider_config() -> Dict[str, Any]:
 
 def _http_json(method: str, url: str, headers: Dict[str, str], payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     body = json.dumps(payload).encode("utf-8") if payload is not None else None
-    req_headers = {"Accept": "application/json", **headers}
+    req_headers = {"Accept": "application/json", "User-Agent": "L-Marchande/1.0", **headers}
     if body is not None:
         req_headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=body, headers=req_headers, method=method)
