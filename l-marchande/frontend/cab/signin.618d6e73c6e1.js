@@ -459,7 +459,8 @@ const siFail = (r) => { STATE.err = r.off ? 'net' : 'server'; tsReport(r.off ? '
 function siDone(user) {
   try { if (user) localStorage.setItem('pr-user-cache-v1', JSON.stringify(user)); } catch (e) {  }
   const next = HOST.query().get('next') || '';
-  location.replace(/^\/[a-z][a-z0-9/_-]*(\?[^#\s\\]*)?$/i.test(next) ? next : ROUTE.dashboard);
+  const fallback = (user && user.role === 'admin') ? '/admin' : ROUTE.dashboard;
+  location.replace(/^\/[a-z][a-z0-9/_-]*(\?[^#\s\\]*)?$/i.test(next) ? next : fallback);
 }
 const siTick = (get, set, sel, say) => { const t = setInterval(() => { const left = get(); if (left <= 0) { clearInterval(t); return; } set(left - 1);
   const el = document.querySelector(sel); if (left - 1 > 0 && el) el.textContent = say(left - 1); else { clearInterval(t); render(); } }, 1000); };

@@ -617,6 +617,24 @@ async def admin_approve_deposit(tx_id: int, request: Request, provider_ref: Opti
 def admin_audit_logs(limit: int = 100, admin: Dict[str, Any] = Depends(get_admin_user)):
     return {"ok": True, "logs": query_all("SELECT * FROM audit_logs ORDER BY id DESC LIMIT ?", (min(limit, 500),))}
 
+@app.get("/api/admin/pending-finance")
+def admin_pending_finance(admin: Dict[str, Any] = Depends(get_admin_user)):
+    deps = query_all("SELECT * FROM transactions WHERE type='deposit' AND status='pending' ORDER BY id DESC LIMIT 50")
+    wds = query_all("SELECT * FROM transactions WHERE type='withdrawal' AND status='pending' ORDER BY id DESC LIMIT 50")
+    return {"ok": True, "deposits": deps, "withdrawals": wds}
+
+@app.get("/api/admin/pending-tasks")
+def admin_pending_tasks(admin: Dict[str, Any] = Depends(get_admin_user)):
+    rows = query_all("""
+        SELECT te.*, u.username, c.title, c.platform
+        FROM task_executions te
+        JOIN users u ON te.worker_id = u.id
+        JOIN campaigns c ON te.campaign_id = c.id
+        WHERE te.status = 'submitted'
+        ORDER BY te.id DESC LIMIT 50
+    """)
+    return {"ok": True, "executions": rows}
+
 @app.post("/api/admin/tasks/{execution_id}/approve")
 def admin_approve_task_execution(execution_id: int, request: Request, admin: Dict[str, Any] = Depends(get_admin_user)):
     client_ip = request.client.host if request.client else "127.0.0.1"

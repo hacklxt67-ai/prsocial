@@ -86,6 +86,11 @@ function renderSidebar(activeRoute) {
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
           ${_st('nav_dashboard', 'Tableau de bord')}
         </a>
+        ${u.role === 'admin' ? `
+        <a class="sidebar-link ${activeRoute === 'admin' ? 'active' : ''}" onclick="Router.navigate('/admin')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+          Administration
+        </a>` : ''}
       </div>
 
       <div class="sidebar-section" style="${userMode === 'worker' ? '' : 'display:none'}">
