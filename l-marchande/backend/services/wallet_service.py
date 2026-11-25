@@ -305,7 +305,7 @@ class WalletService:
                 conn.rollback()
                 return False, f"Dépôt déjà traité (statut: {tx['status']}).", False, False
 
-            if event_id and tx["expires_at"]:
+            if tx["expires_at"]:
                 try:
                     exp_dt = datetime.fromisoformat(str(tx["expires_at"]))
                     if exp_dt.tzinfo is None:
@@ -626,7 +626,7 @@ class WalletService:
             cur = conn.cursor()
             cur.execute("BEGIN IMMEDIATE;")
             tx = cur.execute("SELECT * FROM transactions WHERE id = ? AND type = 'withdrawal'", (tx_id,)).fetchone()
-            if not tx or tx["status"] not in ("pending", "processing"):
+            if not tx or tx["status"] not in ("pending", "dispatching", "processing"):
                 conn.rollback()
                 return False, "Demande de retrait introuvable ou déjà résolue."
 
@@ -647,7 +647,7 @@ class WalletService:
                     return False, "Cette référence externe (payout_reference) a déjà été utilisée."
                 cur.execute("UPDATE users SET hold_balance = ? WHERE id = ?", (new_hold, tx["user_id"]))
                 cur.execute(
-                    "UPDATE transactions SET status = 'paid', reference_id = ?, reconciliation_notes = ? WHERE id = ? AND status IN ('pending', 'processing')",
+                    "UPDATE transactions SET status = 'paid', reference_id = ?, reconciliation_notes = ? WHERE id = ? AND status IN ('pending', 'dispatching', 'processing')",
                     (payout_reference.strip(), provider_response.strip(), tx_id)
                 )
                 if cur.rowcount != 1:
@@ -660,7 +660,7 @@ class WalletService:
                 new_bal = float((to_dec(u["balance"]) + amt).quantize(QUANT_6, rounding=ROUND_HALF_UP))
                 cur.execute("UPDATE users SET balance = ?, hold_balance = ? WHERE id = ?", (new_bal, new_hold, tx["user_id"]))
                 cur.execute(
-                    "UPDATE transactions SET status = ?, balance_after = ?, reference_id = ?, reconciliation_notes = ? WHERE id = ? AND status IN ('pending', 'processing')",
+                    "UPDATE transactions SET status = ?, balance_after = ?, reference_id = ?, reconciliation_notes = ? WHERE id = ? AND status IN ('pending', 'dispatching', 'processing')",
                     (final_status, new_bal, reason or final_status.upper(), provider_response or reason, tx_id)
                 )
                 if cur.rowcount != 1:

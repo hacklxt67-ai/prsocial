@@ -27,7 +27,8 @@ from services.payment_provider import (
     to_dec, get_provider_config, normalize_currency_code, verify_webhook_timestamp,
     verify_nowpayments_ipn_signature, create_provider_deposit_intent,
     verify_external_deposit_with_provider, initiate_provider_payout,
-    verify_external_payout_with_provider, classify_payout_status,
+    verify_external_payout_with_provider, lookup_provider_payout_by_external_id,
+    classify_payout_status,
 )
 from services.task_engine import TaskDistributionEngine
 from services.verification_engine import VerificationEngine
@@ -509,7 +510,8 @@ def deposit(
             "invoice_url": data.get("invoice_url") or "",
         }
     else:
-        ipn_url = f"{str(request.base_url).rstrip('/')}/api/wallet/webhook/deposit"
+        pub_base = os.environ.get("L_MARCHANDE_PUBLIC_URL", "").strip().rstrip("/") or str(request.base_url).rstrip("/")
+        ipn_url = f"{pub_base}/api/wallet/webhook/deposit"
         prov_ok, prov_data, prov_msg = create_provider_deposit_intent(
             tx_id=data["id"],
             amount_currency=to_dec(data["amount_currency"]),
@@ -783,8 +785,28 @@ def admin_audit_logs(limit: int = 100, admin: Dict[str, Any] = Depends(get_admin
 @app.get("/api/admin/pending-finance")
 def admin_pending_finance(admin: Dict[str, Any] = Depends(get_admin_user)):
     deps = query_all("SELECT * FROM transactions WHERE type='deposit' AND status='pending' ORDER BY id DESC LIMIT 50")
-    wds = query_all("SELECT * FROM transactions WHERE type='withdrawal' AND status IN ('pending', 'processing') ORDER BY id DESC LIMIT 50")
+    wds = query_all("SELECT * FROM transactions WHERE type='withdrawal' AND status IN ('pending', 'dispatching', 'processing') ORDER BY id DESC LIMIT 50")
     return {"ok": True, "deposits": deps, "withdrawals": wds}
+
+@app.get("/api/admin/finance/provider-health")
+def admin_finance_provider_health(request: Request, admin: Dict[str, Any] = Depends(get_admin_user)):
+    from security import SECRET_KEY as JWT_SECRET_KEY
+    cfg = get_provider_config()
+    pub_base = os.environ.get("L_MARCHANDE_PUBLIC_URL", "").strip().rstrip("/") or str(request.base_url).rstrip("/")
+    ipn_secret = cfg["ipn_secret"]
+    return {
+        "ok": True,
+        "env_is_production": cfg["is_prod"],
+        "provider_configured": cfg["configured"],
+        "provider_url": cfg["api_url"] or None,
+        "is_production_provider_url": cfg["api_url"] == "https://api.nowpayments.io/v1",
+        "api_key_configured": bool(cfg["api_key"]),
+        "ipn_secret_configured": bool(ipn_secret and len(ipn_secret) >= 32),
+        "ipn_distinct_from_jwt": bool(ipn_secret and not hmac.compare_digest(ipn_secret, JWT_SECRET_KEY)),
+        "payout_auth_configured": bool(cfg["auth_token"] or (cfg["email"] and cfg["password"])),
+        "public_callback_base_url": pub_base,
+        "callback_uses_https": pub_base.lower().startswith("https://"),
+    }
 
 @app.get("/api/admin/finance/reconciliation")
 def admin_finance_reconciliation(admin: Dict[str, Any] = Depends(get_admin_user)):
@@ -830,7 +852,8 @@ def admin_dispatch_withdrawal(tx_id: int, request: Request, admin: Dict[str, Any
     if not ok_claim or not tx:
         raise HTTPException(status_code=400, detail=claim_msg)
 
-    ipn_url = f"{str(request.base_url).rstrip('/')}/api/wallet/webhook/payout"
+    pub_base = os.environ.get("L_MARCHANDE_PUBLIC_URL", "").strip().rstrip("/") or str(request.base_url).rstrip("/")
+    ipn_url = f"{pub_base}/api/wallet/webhook/payout"
     ok_disp, batch_id, disp_msg = initiate_provider_payout(
         tx_id=tx_id,
         address=str(tx["payout_address"]),
@@ -855,17 +878,23 @@ def admin_dispatch_withdrawal(tx_id: int, request: Request, admin: Dict[str, Any
 @app.post("/api/admin/withdrawals/{tx_id}/sync")
 def admin_sync_withdrawal(tx_id: int, request: Request, admin: Dict[str, Any] = Depends(get_admin_user)):
     tx = query_one("SELECT * FROM transactions WHERE id = ? AND type = 'withdrawal'", (tx_id,))
-    if not tx or tx["status"] not in ("pending", "processing"):
+    if not tx or tx["status"] not in ("pending", "dispatching", "processing"):
         raise HTTPException(status_code=400, detail="Retrait introuvable ou déjà résolu.")
     payout_ref = str(tx.get("reference_id") or "").strip()
-    if not payout_ref or payout_ref == "PENDING_PAYOUT":
-        raise HTTPException(status_code=400, detail="Aucune référence prestataire à synchroniser.")
-
-    ext_ok, prov_status, ext_msg = verify_external_payout_with_provider(payout_ref)
-    if not ext_ok:
-        raise HTTPException(status_code=502, detail=ext_msg)
-
     client_ip = request.client.host if request.client else "127.0.0.1"
+
+    if (not payout_ref or payout_ref == "PENDING_PAYOUT") and tx["status"] == "dispatching":
+        rec_ok, rec_batch_id, prov_status, ext_msg = lookup_provider_payout_by_external_id(tx_id)
+        if not rec_ok or not rec_batch_id:
+            raise HTTPException(status_code=502, detail=ext_msg)
+        payout_ref = rec_batch_id
+    else:
+        if not payout_ref or payout_ref == "PENDING_PAYOUT":
+            raise HTTPException(status_code=400, detail="Aucune référence prestataire à synchroniser.")
+        ext_ok, prov_status, ext_msg = verify_external_payout_with_provider(payout_ref)
+        if not ext_ok:
+            raise HTTPException(status_code=502, detail=ext_msg)
+
     bucket = classify_payout_status(prov_status)
     if bucket == "success":
         ok, msg = WalletService.resolve_withdrawal(
@@ -876,13 +905,15 @@ def admin_sync_withdrawal(tx_id: int, request: Request, admin: Dict[str, Any] = 
             tx_id, action="failed", reason=f"Echec prestataire ({prov_status})", provider_response=ext_msg, actor_id=admin["id"], ip_address=client_ip
         )
     elif bucket == "inflight":
-        return {"ok": True, "status": prov_status, "message": f"Retrait #{tx_id} toujours en cours ({prov_status})."}
+        if tx["status"] == "dispatching":
+            WalletService.finalize_withdrawal_dispatch(tx_id, admin["id"], payout_ref, ext_msg, ip_address=client_ip)
+        return {"ok": True, "status": prov_status, "payout_reference": payout_ref, "message": f"Retrait #{tx_id} toujours en cours ({prov_status})."}
     else:
         WalletService.log_payout_alert(tx_id, admin["id"], prov_status, client_ip)
         return {"ok": True, "status": prov_status, "alert": True, "message": f"Statut prestataire inconnu ({prov_status}) : alerte enregistrée, fonds conservés en séquestre."}
     if not ok:
         raise HTTPException(status_code=400, detail=msg)
-    return {"ok": True, "status": prov_status, "message": msg}
+    return {"ok": True, "status": prov_status, "payout_reference": payout_ref, "message": msg}
 
 @app.post("/api/admin/withdrawals/{tx_id}/processing")
 def admin_mark_withdrawal_processing(tx_id: int, request: Request, admin: Dict[str, Any] = Depends(get_admin_user)):

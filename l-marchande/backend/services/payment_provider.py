@@ -316,3 +316,33 @@ def verify_external_payout_with_provider(payout_ref: str) -> Tuple[bool, str, st
     except Exception as e:
         print(f"[!] NOWPAYMENTS VERIFY PAYOUT ERROR (ref={payout_ref}): {e}")
         return False, "error", "Impossible de vérifier le statut du retrait auprès du prestataire."
+
+def lookup_provider_payout_by_external_id(tx_id: int) -> Tuple[bool, str, str, str]:
+    """
+    Rapproche un retrait interrompu (statut 'dispatching') via GET /payout?unique_external_id=WD-{tx_id}
+    sans jamais déclencher un second paiement.
+    """
+    cfg = get_provider_config()
+    if not cfg["configured"]:
+        return False, "", "unconfigured", "Prestataire non configuré."
+    try:
+        headers = {"x-api-key": cfg["api_key"]}
+        token = _get_payout_bearer_token(cfg)
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        target_ext = f"WD-{tx_id}"
+        data = _http_json("GET", f"{cfg['api_url']}/payout?unique_external_id={target_ext}", headers)
+        payouts = data.get("payouts") or data.get("withdrawals") or ([] if not isinstance(data, list) else data)
+        if isinstance(data, dict) and "id" in data and not payouts:
+            payouts = [data]
+        for item in payouts:
+            ext_id = str(item.get("unique_external_id") or "")
+            nested = item.get("withdrawals") or []
+            if ext_id == target_ext or any(str(w.get("unique_external_id") or "") == target_ext for w in nested):
+                batch_id = str(item.get("batch_withdrawal_id") or item.get("id") or "").strip()
+                st = str((nested[0].get("status") if nested else item.get("status")) or "").strip().lower()
+                return True, batch_id, st, f"nowpayments_payout_recovered:{st or 'unknown'}"
+        return False, "", "not_found", "Aucun payout trouvé chez le prestataire pour cette référence."
+    except Exception as e:
+        print(f"[!] NOWPAYMENTS LOOKUP PAYOUT ERROR (tx={tx_id}): {e}")
+        return False, "", "error", "Impossible de rapprocher le retrait auprès du prestataire."
