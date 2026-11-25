@@ -144,6 +144,78 @@ class WalletService:
             conn.close()
 
     @classmethod
+    def cancel_campaign_atomic(
+        cls,
+        campaign_id: int,
+        actor_id: int,
+        is_admin: bool = False,
+        ip_address: str = "127.0.0.1",
+    ) -> Tuple[bool, int, float, str]:
+        """Annule une campagne (active/paused), abandonne les claims en cours et rembourse le budget non consommé atomiquement."""
+        conn = get_db_connection()
+        try:
+            cur = conn.cursor()
+            cur.execute("BEGIN IMMEDIATE;")
+            camp = cur.execute("SELECT * FROM campaigns WHERE id = ?", (campaign_id,)).fetchone()
+            if not camp:
+                conn.rollback()
+                return False, 404, 0.0, "Campagne introuvable."
+            if not is_admin and camp["advertiser_id"] != actor_id:
+                conn.rollback()
+                return False, 403, 0.0, "Accès refusé : cette campagne ne vous appartient pas."
+            if camp["status"] not in ("active", "paused"):
+                conn.rollback()
+                return False, 400, 0.0, f"Impossible d'annuler une campagne au statut '{camp['status']}'."
+
+            # Abandonner les tâches simplement réservées ('claimed')
+            cur.execute("""
+                UPDATE task_executions
+                SET status = 'abandoned',
+                    rejection_reason = 'Campagne annulée par l annonceur'
+                WHERE campaign_id = ? AND status = 'claimed'
+            """, (campaign_id,))
+
+            # Réserver le budget nécessaire pour les tâches déjà soumises ('submitted')
+            submitted_cnt = cur.execute(
+                "SELECT COUNT(*) FROM task_executions WHERE campaign_id = ? AND status = 'submitted'",
+                (campaign_id,)
+            ).fetchone()[0]
+            reserved = round(float(submitted_cnt) * float(camp["cost_per_action"]), 6)
+            rem = float(camp["remaining_budget"])
+            refund = max(0.0, round(rem - reserved, 6))
+
+            cur.execute(
+                "UPDATE campaigns SET status = 'cancelled', remaining_budget = ? WHERE id = ? AND status IN ('active', 'paused')",
+                (min(rem, reserved), campaign_id)
+            )
+            if cur.rowcount != 1:
+                conn.rollback()
+                return False, 400, 0.0, "Conflit lors de l'annulation."
+
+            if refund > 0.0:
+                adv = cur.execute("SELECT balance FROM users WHERE id = ?", (camp["advertiser_id"],)).fetchone()
+                if adv:
+                    new_bal = round(float(adv["balance"]) + refund, 6)
+                    cur.execute("UPDATE users SET balance = ? WHERE id = ?", (new_bal, camp["advertiser_id"]))
+                    cur.execute("""
+                        INSERT INTO transactions (user_id, type, amount, balance_after, status, reference_id, description)
+                        VALUES (?, 'campaign_refund', ?, ?, 'completed', ?, ?)
+                    """, (camp["advertiser_id"], refund, new_bal, f"camp:{campaign_id}", f"Remboursement annulation Campagne #{campaign_id}"))
+
+            cur.execute("""
+                INSERT INTO audit_logs (actor_id, action, target_type, target_id, details, ip_address)
+                VALUES (?, 'campaign_cancelled', 'campaign', ?, ?, ?)
+            """, (actor_id, campaign_id, f"refund={refund:.4f} submitted_reserved={reserved:.4f}", ip_address))
+
+            conn.commit()
+            return True, 200, refund, f"Campagne #{campaign_id} annulée. Remboursement : ${refund:.4f}."
+        except Exception as e:
+            conn.rollback()
+            return False, 500, 0.0, str(e)
+        finally:
+            conn.close()
+
+    @classmethod
     def create_pending_deposit(cls, user_id: int, amount: float, payment_method: str, reference_id: str, currency: str = "USD") -> Optional[int]:
         """Enregistre une intention de dépôt en attente de confirmation prestataire/admin (sans créditer le solde)."""
         if amount <= 0:

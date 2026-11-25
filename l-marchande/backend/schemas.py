@@ -34,12 +34,12 @@ class SocialAccountCreate(BaseModel):
 # --- Campaign Schemas ---
 class CampaignCreateRequest(BaseModel):
     title: str = Field(..., min_length=3, max_length=120)
-    description: Optional[str] = ""
-    platform: str
-    action_type: str
-    target_url: str
-    reward_per_action: float = Field(..., gt=0.0001)
-    target_quantity: int = Field(..., gt=0)
+    description: Optional[str] = Field("", max_length=500)
+    platform: str = Field(..., min_length=2, max_length=32)
+    action_type: str = Field(..., min_length=2, max_length=32)
+    target_url: str = Field(..., min_length=8, max_length=500)
+    reward_per_action: float = Field(..., ge=0.001, le=10.0)
+    target_quantity: int = Field(..., ge=1, le=100000)
 
 # --- Task Execution & Verification Schemas ---
 class TaskStartRequest(BaseModel):

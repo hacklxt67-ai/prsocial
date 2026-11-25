@@ -79,12 +79,14 @@ def run_strict_tests():
     exec_id = exec_data["id"]
     print(f"  [✓] Mission #{exec_id} verrouillée avec succès pour le worker.")
 
-    # 8. Test Vérification 1-Clic Sentinel
-    print("\n[*] 7. Test Vérification 1-Clic Sentinel...")
+    # 8. Test Soumission & Validation Atomique (pas de paiement automatique aveugle)
+    print("\n[*] 7. Test Soumission & Validation Atomique Sentinel...")
     res = client.post(f"/api/tasks/{exec_id}/api-check", headers=worker_headers)
     assert res.status_code == 200, f"Erreur api-check {res.status_code} : {res.text}"
-    check_result = res.json()
-    print(f"  [✓] Vérification réussie : {check_result['message']}")
+    assert res.json()["data"]["status"] == "submitted", res.json()
+    res_app = client.post(f"/api/admin/tasks/{exec_id}/approve", headers=admin_headers)
+    assert res_app.status_code == 200, f"Erreur approve {res_app.status_code} : {res_app.text}"
+    print(f"  [✓] Soumission puis validation atomique réussie : {res_app.json()['message']}")
 
     # 9. Test Contrôle du Solde & Portefeuille après rémunération
     print("\n[*] 8. Test Contrôle du Solde et Grand Livre...")

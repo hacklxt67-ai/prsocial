@@ -161,6 +161,12 @@ def get_admin_user(current_user: Dict[str, Any] = Depends(get_current_user)) -> 
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Privilèges d'administration requis.")
     return current_user
 
+def get_advertiser_user(current_user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    """Vérifie que l'utilisateur possède le rôle annonceur ou administrateur."""
+    if current_user.get("role") not in ("advertiser", "admin"):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Compte annonceur requis pour gérer des campagnes.")
+    return current_user
+
 # ==============================================================================
 # 1. AUTHENTICATION ENDPOINTS
 # ==============================================================================
@@ -401,25 +407,35 @@ def list_my_tasks(
 # ==============================================================================
 # 4. CAMPAIGNS (ADVERTISERS)
 # ==============================================================================
+ALLOWED_CAMPAIGN_PLATFORMS = {"instagram", "telegram", "youtube", "tiktok", "twitter", "website", "vk", "threads", "reddit", "snapchat"}
+ALLOWED_CAMPAIGN_ACTIONS = {"follow", "like", "comment", "view", "join", "subscribe", "retweet", "visit", "surf", "story_view", "reaction"}
+
 @app.get("/api/campaigns")
-def list_campaigns(current_user: Dict[str, Any] = Depends(get_current_user)):
+def list_campaigns(current_user: Dict[str, Any] = Depends(get_advertiser_user)):
     campaigns = query_all("""
         SELECT * FROM campaigns WHERE advertiser_id = ? ORDER BY id DESC
     """, (current_user["id"],))
     return {"campaigns": campaigns}
 
 @app.post("/api/campaigns")
-def create_campaign(req: CampaignCreateRequest, current_user: Dict[str, Any] = Depends(get_current_user)):
+def create_campaign(req: CampaignCreateRequest, current_user: Dict[str, Any] = Depends(get_advertiser_user)):
+    plat = req.platform.strip().lower()
+    act = req.action_type.strip().lower()
+    if plat not in ALLOWED_CAMPAIGN_PLATFORMS:
+        raise HTTPException(status_code=400, detail="Plateforme non autorisée.")
+    if act not in ALLOWED_CAMPAIGN_ACTIONS:
+        raise HTTPException(status_code=400, detail="Type d'action non autorisé.")
+
     cost_per_action = round(req.reward_per_action * 1.4, 4)  # Marge plateforme de 40%
     total_budget = round(cost_per_action * req.target_quantity, 4)
 
     target_url = _validate_campaign_url(req.target_url)
     ok, camp_id, msg = WalletService.create_campaign_atomic(
         advertiser_id=current_user["id"],
-        title=req.title,
-        description=req.description or "",
-        platform=req.platform.lower(),
-        action_type=req.action_type.lower(),
+        title=req.title.strip(),
+        description=(req.description or "").strip(),
+        platform=plat,
+        action_type=act,
         target_url=target_url,
         reward_per_action=req.reward_per_action,
         cost_per_action=cost_per_action,
@@ -600,6 +616,16 @@ async def admin_approve_deposit(tx_id: int, request: Request, provider_ref: Opti
 @app.get("/api/admin/audit-logs")
 def admin_audit_logs(limit: int = 100, admin: Dict[str, Any] = Depends(get_admin_user)):
     return {"ok": True, "logs": query_all("SELECT * FROM audit_logs ORDER BY id DESC LIMIT ?", (min(limit, 500),))}
+
+@app.post("/api/admin/tasks/{execution_id}/approve")
+def admin_approve_task_execution(execution_id: int, request: Request, admin: Dict[str, Any] = Depends(get_admin_user)):
+    client_ip = request.client.host if request.client else "127.0.0.1"
+    ok, msg, data = VerificationEngine.approve_execution_atomic(
+        execution_id=execution_id, reviewer_id=admin["id"], is_admin=True, ip_address=client_ip
+    )
+    if not ok:
+        raise HTTPException(status_code=400, detail=msg)
+    return {"ok": True, "status": "success", "message": msg, "data": data}
 
 @app.post("/api/admin/withdrawals/{tx_id}/approve")
 async def admin_approve_withdrawal(tx_id: int, request: Request, payout_reference: Optional[str] = None, admin: Dict[str, Any] = Depends(get_admin_user)):

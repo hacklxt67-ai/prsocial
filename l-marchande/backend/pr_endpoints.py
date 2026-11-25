@@ -50,6 +50,12 @@ def _require_user(request: Request, authorization: Optional[str] = Header(None))
         raise HTTPException(status_code=401, detail="Not authenticated")
     return u
 
+def _require_advertiser(request: Request, authorization: Optional[str] = Header(None)) -> Dict[str, Any]:
+    u = _require_user(request, authorization)
+    if u.get("role") not in ("advertiser", "admin"):
+        raise HTTPException(status_code=403, detail="Compte annonceur requis.")
+    return u
+
 # ==============================================================================
 # 1. CABINET & DOOR (PR.SOCIAL /cab/ ENGINE)
 # ==============================================================================
@@ -426,30 +432,42 @@ def advertiser_catalog():
     }
 
 @router.get("/api/tasks/orders/my")
-def orders_my(user: Dict[str, Any] = Depends(_require_user)):
+def orders_my(user: Dict[str, Any] = Depends(_require_advertiser)):
     rows = query_all("SELECT * FROM campaigns WHERE advertiser_id = ? ORDER BY id DESC", (user["id"],))
     return {"ok": True, "orders": rows}
 
 @router.get("/api/tasks/orders/stats")
-def orders_stats(user: Dict[str, Any] = Depends(_require_user)):
+def orders_stats(user: Dict[str, Any] = Depends(_require_advertiser)):
     rows = query_all("SELECT COUNT(*) as c, COALESCE(SUM(total_budget),0) as spent FROM campaigns WHERE advertiser_id = ?", (user["id"],))
     return {"ok": True, "total_orders": rows[0]["c"], "total_spent": round(rows[0]["spent"], 4)}
 
 @router.post("/api/tasks/orders")
-async def create_order_alias(request: Request, user: Dict[str, Any] = Depends(_require_user)):
+async def create_order_alias(request: Request, user: Dict[str, Any] = Depends(_require_advertiser)):
+    from main import _validate_campaign_url, ALLOWED_CAMPAIGN_PLATFORMS, ALLOWED_CAMPAIGN_ACTIONS
     body = await request.json()
-    title = body.get("title") or f"{body.get('platform','social')} {body.get('action_type','action')}"
-    platform = str(body.get("platform", "instagram")).lower()
-    action_type = str(body.get("action_type", "like")).lower()
-    target_url = body.get("target_url", "https://pr.social")
-    reward = float(body.get("reward_per_action", 0.005))
-    qty = int(body.get("target_quantity", 10))
+    title = str(body.get("title") or f"{body.get('platform','social')} {body.get('action_type','action')}").strip()
+    desc = str(body.get("description", "")).strip()
+    if len(title) < 3 or len(title) > 120 or len(desc) > 500:
+        raise HTTPException(status_code=400, detail="Titre (3-120 car.) ou description (<=500 car.) invalide.")
+    platform = str(body.get("platform", "")).strip().lower()
+    action_type = str(body.get("action_type", "")).strip().lower()
+    if platform not in ALLOWED_CAMPAIGN_PLATFORMS or action_type not in ALLOWED_CAMPAIGN_ACTIONS:
+        raise HTTPException(status_code=400, detail="Plateforme ou action non autorisée.")
+    target_url = _validate_campaign_url(str(body.get("target_url", "")))
+    try:
+        reward = float(body.get("reward_per_action", 0.005))
+        qty = int(body.get("target_quantity", 10))
+    except Exception:
+        raise HTTPException(status_code=400, detail="Paramètres numériques invalides.")
+    if not (0.001 <= reward <= 10.0) or not (1 <= qty <= 100000):
+        raise HTTPException(status_code=400, detail="Récompense ($0.001-$10) ou quantité (1-100000) hors limites.")
+
     cost = round(reward * 1.4, 4)
     total_budget = round(cost * qty, 4)
     ok, cid, msg = WalletService.create_campaign_atomic(
         advertiser_id=user["id"],
         title=title,
-        description=body.get("description", ""),
+        description=desc,
         platform=platform,
         action_type=action_type,
         target_url=target_url,
@@ -463,14 +481,38 @@ async def create_order_alias(request: Request, user: Dict[str, Any] = Depends(_r
     return {"ok": True, "order_id": cid}
 
 @router.post("/api/tasks/orders/{order_id}/cancel")
-def cancel_order(order_id: int, user: Dict[str, Any] = Depends(_require_user)):
-    execute_commit("UPDATE campaigns SET status='cancelled' WHERE id=? AND advertiser_id=?", (order_id, user["id"]))
-    return {"ok": True}
+def cancel_order(order_id: int, request: Request, user: Dict[str, Any] = Depends(_require_advertiser)):
+    client_ip = request.client.host if request.client else "127.0.0.1"
+    ok, code, refund, msg = WalletService.cancel_campaign_atomic(
+        campaign_id=order_id, actor_id=user["id"], is_admin=(user.get("role") == "admin"), ip_address=client_ip
+    )
+    if not ok:
+        raise HTTPException(status_code=code, detail=msg)
+    return {"ok": True, "refund": refund, "message": msg}
 
 @router.get("/api/tasks/orders/{order_id}/report")
-def order_report(order_id: int, user: Dict[str, Any] = Depends(_require_user)):
-    rows = query_all("SELECT * FROM task_executions WHERE campaign_id = ?", (order_id,))
+def order_report(order_id: int, user: Dict[str, Any] = Depends(_require_advertiser)):
+    camp = query_one("SELECT id, advertiser_id FROM campaigns WHERE id = ?", (order_id,))
+    if not camp:
+        raise HTTPException(status_code=404, detail="Commande introuvable.")
+    if user.get("role") != "admin" and camp["advertiser_id"] != user["id"]:
+        raise HTTPException(status_code=403, detail="Accès refusé : cette commande ne vous appartient pas.")
+    rows = query_all("SELECT id, campaign_id, status, claimed_at, submitted_at, verified_at, reward_amount, proof_type FROM task_executions WHERE campaign_id = ?", (order_id,))
     return {"ok": True, "executions": rows}
+
+@router.post("/api/tasks/orders/{order_id}/executions/{execution_id}/approve")
+def approve_order_execution(order_id: int, execution_id: int, request: Request, user: Dict[str, Any] = Depends(_require_advertiser)):
+    ex = query_one("SELECT campaign_id FROM task_executions WHERE id = ?", (execution_id,))
+    if not ex or ex["campaign_id"] != order_id:
+        raise HTTPException(status_code=404, detail="Exécution introuvable pour cette commande.")
+    client_ip = request.client.host if request.client else "127.0.0.1"
+    ok, msg, data = VerificationEngine.approve_execution_atomic(
+        execution_id=execution_id, reviewer_id=user["id"], is_admin=(user.get("role") == "admin"), ip_address=client_ip
+    )
+    if not ok:
+        status_code = 403 if "Accès refusé" in msg else 400
+        raise HTTPException(status_code=status_code, detail=msg)
+    return {"ok": True, "message": msg, "data": data}
 
 # ==============================================================================
 # 5. PROFILE, WALLET, PREMIUM, RECOVERY, AUTOEARN, SUPPORT, TOOLS
