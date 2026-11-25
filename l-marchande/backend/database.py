@@ -258,6 +258,8 @@ def init_db():
             "ALTER TABLE transactions ADD COLUMN expires_at TIMESTAMP",
             "ALTER TABLE transactions ADD COLUMN reconciliation_notes TEXT",
             "ALTER TABLE transactions ADD COLUMN payout_address TEXT",
+            "ALTER TABLE transactions ADD COLUMN provider_intent_id TEXT",
+            "ALTER TABLE transactions ADD COLUMN invoice_url TEXT",
             "ALTER TABLE webhook_events ADD COLUMN payload_hash TEXT",
         ):
             try:

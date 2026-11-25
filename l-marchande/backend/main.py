@@ -24,10 +24,10 @@ from schemas import (
 )
 from services.wallet_service import WalletService
 from services.payment_provider import (
-    to_dec, get_provider_config, verify_webhook_timestamp,
+    to_dec, get_provider_config, normalize_currency_code, verify_webhook_timestamp,
     verify_nowpayments_ipn_signature, create_provider_deposit_intent,
     verify_external_deposit_with_provider, initiate_provider_payout,
-    verify_external_payout_with_provider,
+    verify_external_payout_with_provider, classify_payout_status,
 )
 from services.task_engine import TaskDistributionEngine
 from services.verification_engine import VerificationEngine
@@ -503,17 +503,28 @@ def deposit(
     if not ok or not data:
         raise HTTPException(status_code=400, detail=msg or "Impossible de créer la demande de dépôt.")
 
-    ipn_url = f"{str(request.base_url).rstrip('/')}/api/wallet/webhook/deposit"
-    prov_ok, prov_data, prov_msg = create_provider_deposit_intent(
-        tx_id=data["id"],
-        amount_currency=to_dec(data["amount_currency"]),
-        currency=data["currency"],
-        method=data["payment_method"],
-        reference_id=data["reference_id"],
-        ipn_callback_url=ipn_url,
-    )
-    if not prov_ok:
-        raise HTTPException(status_code=503, detail=prov_msg)
+    if data.get("provider_intent_id"):
+        prov_data = {
+            "provider_intent_id": data["provider_intent_id"],
+            "invoice_url": data.get("invoice_url") or "",
+        }
+    else:
+        ipn_url = f"{str(request.base_url).rstrip('/')}/api/wallet/webhook/deposit"
+        prov_ok, prov_data, prov_msg = create_provider_deposit_intent(
+            tx_id=data["id"],
+            amount_currency=to_dec(data["amount_currency"]),
+            currency=data["currency"],
+            method=data["payment_method"],
+            reference_id=data["reference_id"],
+            ipn_callback_url=ipn_url,
+        )
+        if not prov_ok:
+            raise HTTPException(status_code=503, detail=prov_msg)
+        WalletService.save_deposit_provider_intent(
+            data["id"],
+            prov_data.get("provider_intent_id", data["reference_id"]),
+            prov_data.get("invoice_url", ""),
+        )
     return {
         "status": "pending",
         "tx_id": data["id"],
@@ -530,7 +541,11 @@ def deposit(
         "message": msg,
     }
 
+MAX_IPN_BODY_BYTES = 65536
+
 def _verify_webhook_auth(raw_body: bytes, payload: Dict[str, Any], x_webhook_signature: Optional[str], x_nowpayments_sig: Optional[str], x_webhook_timestamp: Optional[str]) -> None:
+    if len(raw_body) > MAX_IPN_BODY_BYTES:
+        raise HTTPException(status_code=413, detail="Payload webhook trop volumineux.")
     from security import SECRET_KEY as JWT_SECRET_KEY
     cfg = get_provider_config()
     webhook_secret = cfg["ipn_secret"]
@@ -560,6 +575,8 @@ async def deposit_webhook(
     x_webhook_timestamp: Optional[str] = Header(None),
 ):
     raw_body = await request.body()
+    if len(raw_body) > MAX_IPN_BODY_BYTES:
+        raise HTTPException(status_code=413, detail="Payload webhook trop volumineux.")
     payload_hash = hashlib.sha256(raw_body).hexdigest()
     try:
         import json as _json
@@ -572,15 +589,14 @@ async def deposit_webhook(
     provider_ref = str(payload.get("provider_ref") or payload.get("payment_id") or "").strip()
     event_id = str(payload.get("event_id") or (f"np_dep_{provider_ref}" if provider_ref else "")).strip()
     tx_id = int(payload.get("tx_id") or payload.get("order_id") or 0)
-    raw_amount = payload.get("amount", payload.get("price_amount", payload.get("actually_paid")))
+    raw_amount = payload.get("amount", payload.get("price_amount"))
     if not event_id or tx_id <= 0 or raw_amount is None or not provider_ref:
         raise HTTPException(status_code=400, detail="event_id/payment_id, tx_id/order_id, provider_ref et amount sont obligatoires.")
 
-    expected_currency = str(payload.get("currency") or payload.get("price_currency") or "USD").strip().upper()
-    if expected_currency.startswith("USDT"):
-        expected_currency = "USDT"
-    ext_ok, ext_msg = verify_external_deposit_with_provider(
+    expected_currency = normalize_currency_code(str(payload.get("currency") or payload.get("price_currency") or "USD"))
+    ext_ok, _, ext_msg = verify_external_deposit_with_provider(
         provider_ref=provider_ref,
+        expected_tx_id=tx_id,
         expected_amount=to_dec(raw_amount),
         expected_currency=expected_currency,
     )
@@ -613,6 +629,8 @@ async def payout_webhook(
     x_webhook_timestamp: Optional[str] = Header(None),
 ):
     raw_body = await request.body()
+    if len(raw_body) > MAX_IPN_BODY_BYTES:
+        raise HTTPException(status_code=413, detail="Payload webhook trop volumineux.")
     try:
         import json as _json
         payload = _json.loads(raw_body.decode("utf-8"))
@@ -635,16 +653,20 @@ async def payout_webhook(
         raise HTTPException(status_code=403, detail=ext_msg)
 
     client_ip = request.client.host if request.client else "127.0.0.1"
-    if prov_status in ("finished", "confirmed", "paid"):
+    bucket = classify_payout_status(prov_status)
+    if bucket == "success":
         ok, msg = WalletService.resolve_withdrawal(
             tx_id, action="paid", payout_reference=payout_ref, provider_response=ext_msg, actor_id=0, ip_address=client_ip
         )
-    elif prov_status in ("failed", "rejected", "expired"):
+    elif bucket == "failed":
         ok, msg = WalletService.resolve_withdrawal(
             tx_id, action="failed", reason=f"Echec prestataire ({prov_status})", provider_response=ext_msg, actor_id=0, ip_address=client_ip
         )
-    else:
+    elif bucket == "inflight":
         return {"ok": True, "status": prov_status, "message": f"Retrait #{tx_id} toujours en cours ({prov_status})."}
+    else:
+        WalletService.log_payout_alert(tx_id, 0, prov_status, client_ip)
+        return {"ok": True, "status": prov_status, "alert": True, "message": f"Statut prestataire inconnu ({prov_status}) : alerte enregistrée, fonds conservés en séquestre."}
 
     if not ok:
         raise HTTPException(status_code=400, detail=msg)
@@ -731,8 +753,9 @@ def admin_approve_deposit(
     cfg = get_provider_config()
     cur_str = req.received_currency.value if hasattr(req.received_currency, "value") else str(req.received_currency)
     if cfg["configured"] or cfg["is_prod"]:
-        ext_ok, ext_msg = verify_external_deposit_with_provider(
+        ext_ok, _, ext_msg = verify_external_deposit_with_provider(
             provider_ref=req.provider_ref,
+            expected_tx_id=tx_id,
             expected_amount=to_dec(req.received_amount),
             expected_currency=cur_str,
         )
@@ -802,25 +825,23 @@ def admin_approve_task_execution(execution_id: int, request: Request, admin: Dic
 
 @app.post("/api/admin/withdrawals/{tx_id}/dispatch")
 def admin_dispatch_withdrawal(tx_id: int, request: Request, admin: Dict[str, Any] = Depends(get_admin_user)):
-    tx = query_one("SELECT * FROM transactions WHERE id = ? AND type = 'withdrawal'", (tx_id,))
-    if not tx or tx["status"] != "pending":
-        raise HTTPException(status_code=400, detail="Retrait introuvable ou non au statut 'pending'.")
-    addr = str(tx.get("payout_address") or "").strip()
-    if not addr:
-        raise HTTPException(status_code=400, detail="Adresse de destination absente pour ce retrait.")
+    client_ip = request.client.host if request.client else "127.0.0.1"
+    ok_claim, tx, claim_msg = WalletService.claim_withdrawal_for_dispatch(tx_id, actor_id=admin["id"], ip_address=client_ip)
+    if not ok_claim or not tx:
+        raise HTTPException(status_code=400, detail=claim_msg)
 
     ipn_url = f"{str(request.base_url).rstrip('/')}/api/wallet/webhook/payout"
     ok_disp, batch_id, disp_msg = initiate_provider_payout(
         tx_id=tx_id,
-        address=addr,
+        address=str(tx["payout_address"]),
         amount_usdt=to_dec(abs(float(tx["amount_currency"] or tx["amount"]))),
         ipn_callback_url=ipn_url,
     )
     if not ok_disp:
+        WalletService.revert_withdrawal_dispatch(tx_id, admin["id"], disp_msg, ip_address=client_ip)
         raise HTTPException(status_code=502, detail=disp_msg)
 
-    client_ip = request.client.host if request.client else "127.0.0.1"
-    ok, msg = WalletService.mark_withdrawal_processing(
+    ok, msg = WalletService.finalize_withdrawal_dispatch(
         tx_id,
         actor_id=admin["id"],
         payout_reference=batch_id,
@@ -845,16 +866,20 @@ def admin_sync_withdrawal(tx_id: int, request: Request, admin: Dict[str, Any] = 
         raise HTTPException(status_code=502, detail=ext_msg)
 
     client_ip = request.client.host if request.client else "127.0.0.1"
-    if prov_status in ("finished", "confirmed", "paid"):
+    bucket = classify_payout_status(prov_status)
+    if bucket == "success":
         ok, msg = WalletService.resolve_withdrawal(
             tx_id, action="paid", payout_reference=payout_ref, provider_response=ext_msg, actor_id=admin["id"], ip_address=client_ip
         )
-    elif prov_status in ("failed", "rejected", "expired"):
+    elif bucket == "failed":
         ok, msg = WalletService.resolve_withdrawal(
             tx_id, action="failed", reason=f"Echec prestataire ({prov_status})", provider_response=ext_msg, actor_id=admin["id"], ip_address=client_ip
         )
-    else:
+    elif bucket == "inflight":
         return {"ok": True, "status": prov_status, "message": f"Retrait #{tx_id} toujours en cours ({prov_status})."}
+    else:
+        WalletService.log_payout_alert(tx_id, admin["id"], prov_status, client_ip)
+        return {"ok": True, "status": prov_status, "alert": True, "message": f"Statut prestataire inconnu ({prov_status}) : alerte enregistrée, fonds conservés en séquestre."}
     if not ok:
         raise HTTPException(status_code=400, detail=msg)
     return {"ok": True, "status": prov_status, "message": msg}

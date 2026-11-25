@@ -261,6 +261,13 @@ class WalletService:
             conn.close()
 
     @classmethod
+    def save_deposit_provider_intent(cls, tx_id: int, provider_intent_id: str, invoice_url: str) -> None:
+        execute_commit(
+            "UPDATE transactions SET provider_intent_id = ?, invoice_url = ? WHERE id = ? AND type = 'deposit'",
+            (provider_intent_id, invoice_url, tx_id)
+        )
+
+    @classmethod
     def approve_pending_deposit(
         cls,
         tx_id: int,
@@ -297,6 +304,17 @@ class WalletService:
             if tx["status"] != "pending":
                 conn.rollback()
                 return False, f"Dépôt déjà traité (statut: {tx['status']}).", False, False
+
+            if event_id and tx["expires_at"]:
+                try:
+                    exp_dt = datetime.fromisoformat(str(tx["expires_at"]))
+                    if exp_dt.tzinfo is None:
+                        exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+                    if datetime.now(timezone.utc) > exp_dt:
+                        conn.rollback()
+                        return False, "Intention de dépôt expirée.", False, False
+                except ValueError:
+                    pass
 
             # Séparation des responsabilités : un admin ne peut pas auto-approuver son propre dépôt
             if not event_id and actor_id and actor_id == tx["user_id"]:
@@ -444,6 +462,111 @@ class WalletService:
             return False, None, str(e), False
         finally:
             conn.close()
+
+    @classmethod
+    def save_deposit_provider_intent(cls, tx_id: int, provider_intent_id: str, invoice_url: str) -> None:
+        execute_commit(
+            "UPDATE transactions SET provider_intent_id = ?, invoice_url = ? WHERE id = ? AND type = 'deposit'",
+            (provider_intent_id, invoice_url, tx_id)
+        )
+
+    @classmethod
+    def claim_withdrawal_for_dispatch(
+        cls, tx_id: int, actor_id: int, ip_address: str = "127.0.0.1"
+    ) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+        """Réserve atomiquement un retrait crypto_usdt (pending -> dispatching) avant l'appel API prestataire."""
+        conn = get_db_connection()
+        try:
+            cur = conn.cursor()
+            cur.execute("BEGIN IMMEDIATE;")
+            tx = cur.execute("SELECT * FROM transactions WHERE id = ? AND type = 'withdrawal'", (tx_id,)).fetchone()
+            if not tx:
+                conn.rollback()
+                return False, None, "Retrait introuvable."
+            if tx["status"] != "pending":
+                conn.rollback()
+                return False, None, f"Retrait non disponible pour lancement (statut: {tx['status']})."
+            if (tx["payment_method"] or "") != "crypto_usdt" or (tx["currency"] or "").upper() not in ("USD", "USDT"):
+                conn.rollback()
+                return False, None, "Le dispatch automatique NOWPayments est réservé aux retraits crypto_usdt (USD/USDT)."
+            if not str(tx["payout_address"] or "").strip():
+                conn.rollback()
+                return False, None, "Adresse de destination absente."
+
+            cur.execute(
+                "UPDATE transactions SET status = 'dispatching' WHERE id = ? AND type = 'withdrawal' AND status = 'pending'",
+                (tx_id,)
+            )
+            if cur.rowcount != 1:
+                conn.rollback()
+                return False, None, "Conflit : retrait déjà en cours de lancement."
+            cur.execute("""
+                INSERT INTO audit_logs (actor_id, action, target_type, target_id, details, ip_address)
+                VALUES (?, 'withdrawal_dispatch_started', 'withdrawal', ?, 'locked_for_provider_dispatch', ?)
+            """, (actor_id, tx_id, ip_address))
+            conn.commit()
+            return True, dict(tx), "Verrouillé pour lancement."
+        except Exception as e:
+            conn.rollback()
+            return False, None, str(e)
+        finally:
+            conn.close()
+
+    @classmethod
+    def finalize_withdrawal_dispatch(
+        cls, tx_id: int, actor_id: int, payout_reference: str, provider_response: str, ip_address: str = "127.0.0.1"
+    ) -> Tuple[bool, str]:
+        conn = get_db_connection()
+        try:
+            cur = conn.cursor()
+            cur.execute("BEGIN IMMEDIATE;")
+            cur.execute(
+                "UPDATE transactions SET status = 'processing', reference_id = ?, reconciliation_notes = ? WHERE id = ? AND type = 'withdrawal' AND status = 'dispatching'",
+                (payout_reference.strip(), provider_response.strip(), tx_id)
+            )
+            if cur.rowcount != 1:
+                conn.rollback()
+                return False, "Retrait introuvable ou non au statut 'dispatching'."
+            cur.execute("""
+                INSERT INTO audit_logs (actor_id, action, target_type, target_id, details, ip_address)
+                VALUES (?, 'withdrawal_processing', 'withdrawal', ?, ?, ?)
+            """, (actor_id, tx_id, f"ref={payout_reference.strip()} {provider_response.strip()}", ip_address))
+            conn.commit()
+            return True, f"Retrait #{tx_id} envoyé au prestataire ('processing')."
+        except Exception as e:
+            conn.rollback()
+            return False, str(e)
+        finally:
+            conn.close()
+
+    @classmethod
+    def revert_withdrawal_dispatch(
+        cls, tx_id: int, actor_id: int, reason: str, ip_address: str = "127.0.0.1"
+    ) -> None:
+        conn = get_db_connection()
+        try:
+            cur = conn.cursor()
+            cur.execute("BEGIN IMMEDIATE;")
+            cur.execute(
+                "UPDATE transactions SET status = 'pending', reconciliation_notes = ? WHERE id = ? AND type = 'withdrawal' AND status = 'dispatching'",
+                (reason[:250], tx_id)
+            )
+            cur.execute("""
+                INSERT INTO audit_logs (actor_id, action, target_type, target_id, details, ip_address)
+                VALUES (?, 'withdrawal_dispatch_failed', 'withdrawal', ?, ?, ?)
+            """, (actor_id, tx_id, reason[:250], ip_address))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+        finally:
+            conn.close()
+
+    @classmethod
+    def log_payout_alert(cls, tx_id: int, actor_id: int, raw_status: str, ip_address: str = "127.0.0.1") -> None:
+        execute_commit("""
+            INSERT INTO audit_logs (actor_id, action, target_type, target_id, details, ip_address)
+            VALUES (?, 'payout_unknown_status', 'withdrawal', ?, ?, ?)
+        """, (actor_id, tx_id, f"unknown_provider_status={raw_status}", ip_address))
 
     @classmethod
     def mark_withdrawal_processing(

@@ -38,8 +38,23 @@ COORDINATE_PATTERNS: Dict[str, re.Pattern] = {
     "bank_transfer": re.compile(r"^[A-Z0-9\-\s]{8,34}$"),
 }
 
+# Statuts NOWPayments explicites
+DEPOSIT_FINAL_STATUSES = {"finished"}
+DEPOSIT_PENDING_STATUSES = {"waiting", "confirming", "confirmed", "sending", "partially_paid"}
+DEPOSIT_FAILED_STATUSES = {"failed", "refunded", "expired"}
+
+PAYOUT_SUCCESS_STATUSES = {"finished", "confirmed", "paid"}
+PAYOUT_INFLIGHT_STATUSES = {"creating", "waiting", "processing", "sending"}
+PAYOUT_FAILED_STATUSES = {"failed", "rejected", "expired", "refunded"}
+
 def to_dec(val: Any) -> Decimal:
     return Decimal(str(val)).quantize(QUANT_6, rounding=ROUND_HALF_UP)
+
+def normalize_currency_code(code: str) -> str:
+    c = (code or "").strip().upper()
+    if c.startswith("USDT"):
+        return "USDT"
+    return c
 
 def validate_method_currency(method: str, currency: str) -> Tuple[bool, str]:
     allowed = METHOD_ALLOWED_CURRENCIES.get(method)
@@ -133,12 +148,15 @@ def create_provider_deposit_intent(
     reference_id: str,
     ipn_callback_url: str = "",
 ) -> Tuple[bool, Dict[str, Any], str]:
-    """Crée une facture NOWPayments (POST /invoice) si le prestataire est configuré."""
+    """Crée une facture NOWPayments (POST /invoice) avec order_id stable si le prestataire est configuré."""
     cfg = get_provider_config()
     if not cfg["configured"]:
         if cfg["is_prod"]:
-            return False, {}, "Prestataire NOWPayments non configuré en production."
+            return False, {}, "Prestataire de paiement non configuré."
         return True, {"provider_intent_id": reference_id, "invoice_url": ""}, "local_sandbox"
+
+    if method != "crypto_usdt" or currency.upper() not in ("USD", "USDT"):
+        return False, {}, "Méthode ou devise non prise en charge par NOWPayments."
 
     payload = {
         "price_amount": float(amount_currency),
@@ -156,17 +174,27 @@ def create_provider_deposit_intent(
             "invoice_url": str(data.get("invoice_url") or ""),
         }, "nowpayments_invoice_created"
     except Exception as e:
-        return False, {}, f"Erreur création facture NOWPayments : {e}"
+        print(f"[!] NOWPAYMENTS INVOICE ERROR (tx={tx_id}): {e}")
+        return False, {}, "Erreur de communication lors de la création de la facture prestataire."
 
-def verify_external_deposit_with_provider(provider_ref: str, expected_amount: Decimal, expected_currency: str) -> Tuple[bool, str]:
-    """Vérifie la confirmation réelle d'un paiement dépôt via GET /payment/{provider_ref}."""
+def verify_external_deposit_with_provider(
+    provider_ref: str,
+    expected_tx_id: int,
+    expected_amount: Decimal,
+    expected_currency: str,
+) -> Tuple[bool, str, str]:
+    """
+    Vérifie la confirmation réelle d'un paiement dépôt via GET /payment/{provider_ref}.
+    Retourne (ok, provider_status, message_sans_detail_interne).
+    Contrôle : order_id == expected_tx_id, statut == 'finished', price_currency/price_amount et pay_currency/actually_paid.
+    """
     cfg = get_provider_config()
     if not cfg["configured"]:
         if cfg["is_prod"]:
-            return False, "Aucun prestataire externe configuré pour vérifier la preuve de paiement en production."
+            return False, "unconfigured", "Aucun prestataire externe configuré en production."
         if len((provider_ref or "").strip()) < 4:
-            return False, "Référence prestataire (provider_ref) manquante."
-        return True, "verified_local_hmac"
+            return False, "invalid_ref", "Référence prestataire (provider_ref) manquante."
+        return True, "finished", "verified_local_hmac"
 
     try:
         data = _http_json(
@@ -174,19 +202,32 @@ def verify_external_deposit_with_provider(provider_ref: str, expected_amount: De
             f"{cfg['api_url']}/payment/{provider_ref.strip()}",
             {"x-api-key": cfg["api_key"]},
         )
-        st = str(data.get("payment_status", "")).lower()
-        if st not in ("finished", "confirmed", "paid"):
-            return False, f"Statut prestataire non finalisé : {st}"
+        got_order = str(data.get("order_id") or "").strip()
+        if got_order != str(expected_tx_id):
+            return False, "order_mismatch", "Référence de commande prestataire non concordante."
 
-        got_cur = str(data.get("price_currency") or data.get("pay_currency") or "").upper()
-        norm_cur = "USDT" if got_cur.startswith("USDT") else got_cur
-        exp_norm = "USDT" if expected_currency.upper().startswith("USDT") else expected_currency.upper()
-        got_amt = to_dec(data.get("actually_paid") or data.get("price_amount") or 0)
-        if norm_cur != exp_norm or got_amt < expected_amount:
-            return False, f"Écart prestataire : reçu {got_amt} {norm_cur}, attendu {expected_amount} {exp_norm}"
-        return True, f"nowpayments_verified:{st}"
+        st = str(data.get("payment_status") or "").strip().lower()
+        if st not in DEPOSIT_FINAL_STATUSES:
+            return False, st or "unknown", f"Statut prestataire non finalisé ({st or 'inconnu'})."
+
+        # Vérification cohérente des unités : price_amount dans price_currency
+        price_cur = normalize_currency_code(str(data.get("price_currency") or ""))
+        exp_cur = normalize_currency_code(expected_currency)
+        price_amt = to_dec(data.get("price_amount") or 0)
+        if price_cur != exp_cur or price_amt < expected_amount:
+            return False, "amount_mismatch", "Montant ou devise de facture non concordant."
+
+        # Vérification dans la devise crypto payée (actually_paid vs pay_amount dans pay_currency)
+        if "pay_amount" in data and "actually_paid" in data:
+            pay_amt = to_dec(data.get("pay_amount") or 0)
+            act_paid = to_dec(data.get("actually_paid") or 0)
+            if pay_amt > 0 and act_paid < pay_amt:
+                return False, "underpaid", "Paiement crypto partiel ou insuffisant."
+
+        return True, st, f"nowpayments_verified:{st}"
     except Exception as e:
-        return False, f"Échec vérification API prestataire : {e}"
+        print(f"[!] NOWPAYMENTS VERIFY DEPOSIT ERROR (ref={provider_ref}): {e}")
+        return False, "provider_error", "Impossible de vérifier le paiement auprès du prestataire."
 
 def _get_payout_bearer_token(cfg: Dict[str, Any]) -> Optional[str]:
     if cfg["auth_token"]:
@@ -207,7 +248,7 @@ def initiate_provider_payout(
     amount_usdt: Decimal,
     ipn_callback_url: str = "",
 ) -> Tuple[bool, str, str]:
-    """Déclenche un retrait automatique via NOWPayments POST /payout (sans marquer payé avant IPN/polling)."""
+    """Déclenche un retrait automatique crypto_usdt via NOWPayments POST /payout."""
     cfg = get_provider_config()
     if not cfg["configured"]:
         return False, "", "Prestataire NOWPayments non configuré pour les retraits automatiques."
@@ -218,7 +259,7 @@ def initiate_provider_payout(
     try:
         token = _get_payout_bearer_token(cfg)
         if not token:
-            return False, "", "Jeton d'authentification payout NOWPayments manquant."
+            return False, "", "Authentification payout prestataire indisponible."
         withdrawal_item: Dict[str, Any] = {
             "address": cleaned_addr,
             "currency": "usdttrc20",
@@ -236,12 +277,24 @@ def initiate_provider_payout(
             {"x-api-key": cfg["api_key"], "Authorization": f"Bearer {token}"},
             payload,
         )
-        batch_id = str(data.get("id") or "")
+        batch_id = str(data.get("id") or "").strip()
         if not batch_id:
-            return False, "", f"Réponse payout invalide : {data}"
+            return False, "", "Réponse invalide du prestataire lors du lancement du retrait."
         return True, batch_id, f"nowpayments_payout_dispatched:{batch_id}"
     except Exception as e:
-        return False, "", f"Erreur lancement payout NOWPayments : {e}"
+        print(f"[!] NOWPAYMENTS PAYOUT ERROR (tx={tx_id}): {e}")
+        return False, "", "Erreur de communication lors du lancement du retrait prestataire."
+
+def classify_payout_status(raw_status: str) -> str:
+    """Classe explicitement tout statut payout NOWPayments en 'success', 'failed', 'inflight' ou 'unknown'."""
+    st = (raw_status or "").strip().lower()
+    if st in PAYOUT_SUCCESS_STATUSES:
+        return "success"
+    if st in PAYOUT_FAILED_STATUSES:
+        return "failed"
+    if st in PAYOUT_INFLIGHT_STATUSES:
+        return "inflight"
+    return "unknown"
 
 def verify_external_payout_with_provider(payout_ref: str) -> Tuple[bool, str, str]:
     """Vérifie le statut réel d'un retrait via NOWPayments GET /payout/{payout_ref}."""
@@ -258,7 +311,8 @@ def verify_external_payout_with_provider(payout_ref: str) -> Tuple[bool, str, st
             headers["Authorization"] = f"Bearer {token}"
         data = _http_json("GET", f"{cfg['api_url']}/payout/{payout_ref.strip()}", headers)
         withdrawals = data.get("withdrawals") or []
-        st = str((withdrawals[0].get("status") if withdrawals else data.get("status")) or "").lower()
-        return True, st, f"nowpayments_payout_status:{st}"
+        st = str((withdrawals[0].get("status") if withdrawals else data.get("status")) or "").strip().lower()
+        return True, st, f"nowpayments_payout_status:{st or 'unknown'}"
     except Exception as e:
-        return False, "error", f"Échec vérification payout NOWPayments : {e}"
+        print(f"[!] NOWPAYMENTS VERIFY PAYOUT ERROR (ref={payout_ref}): {e}")
+        return False, "error", "Impossible de vérifier le statut du retrait auprès du prestataire."
