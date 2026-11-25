@@ -160,9 +160,13 @@ class VerificationEngine:
             if ex["status"] == "verified":
                 conn.rollback()
                 return False, "Mission déjà validée et payée.", {"already_paid": True}
-            if ex["status"] not in ("submitted", "claimed"):
+            if ex["status"] != "submitted":
                 conn.rollback()
-                return False, f"Statut non éligible à la validation ({ex['status']}).", {}
+                return False, f"Seule une mission soumise ('submitted') peut être approuvée (statut actuel : {ex['status']}).", {}
+
+            if ex["campaign_status"] not in ("active", "paused", "cancelled"):
+                conn.rollback()
+                return False, f"Campagne non approuvable (statut : {ex['campaign_status']}).", {}
 
             cost = float(ex["cost_per_action"])
             reward = float(ex["reward_per_action"])
@@ -173,11 +177,11 @@ class VerificationEngine:
                 conn.rollback()
                 return False, "Budget ou places de la campagne épuisés.", {}
 
-            # 1. Verrouiller l'exécution -> verified
+            # 1. Verrouiller l'exécution -> verified (strictement depuis 'submitted')
             cur.execute("""
                 UPDATE task_executions
                 SET status = 'verified', verified_at = CURRENT_TIMESTAMP
-                WHERE id = ? AND status IN ('submitted', 'claimed')
+                WHERE id = ? AND status = 'submitted'
             """, (execution_id,))
             if cur.rowcount != 1:
                 conn.rollback()
