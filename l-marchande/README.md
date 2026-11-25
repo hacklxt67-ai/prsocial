@@ -1,52 +1,50 @@
-# 🏢 L-MARCHANDE ENTERPRISE v1.0
-### Plateforme SaaS d'Engagement & Monétisation Réseaux Sociaux Haute Performance
+# 🏢 L-MARCHANDE ENTERPRISE
+### Plateforme d'Engagement & Monétisation Réseaux Sociaux (Architecture Sécurisée)
 
-L-MARCHANDE est une plateforme complète et autonome développée pour les entreprises souhaitant opérer leur propre écosystème de micro-tâches et d'engagement social (alternative 100% indépendante et souveraine à PR.Social).
-
----
-
-## ⚡ Fonctionnalités Clés
-
-### 1. 🌐 Frontend & Expérience Utilisateur (UI/UX)
-- **Design Glassmorphism Cyberpunk & Fintech** : Interface sombre haute définition optimisée pour mobile, tablette et desktop (Tailwind CSS, Plus Jakarta Sans, Lucide Icons).
-- **Missions Réseaux Sociaux en Direct** : Filtres par réseaux (Instagram, Telegram, YouTube, TikTok, Twitter/X, Surf Web).
-- **Exécution & Vérification en 1-Clic** : Minuteur interactif (25 min), consignes de sécurité, ouverture directe du lien et validation instantanée via l'API.
-- **Espace Annonceur (Campagnes)** : Simulateur de devis instantané avec marge plateforme intégrée (40%), suivi de progression en temps réel.
-- **Portefeuille & Grand Livre** : Dépôts et retraits automatiques (USDT TRC20/BEP20, Payeer, Mobile Money, Virement), historique comptable complet.
-- **Programme d'Affiliation (10% à Vie)** : Lien unique de parrainage avec copie en 1 clic et commission automatique sur chaque mission complétée par les filleuls.
-- **Panneau d'Administration Sentinel** : Modération des utilisateurs, statistiques globales, journal des alertes anti-triche et bascule Bannir / Réactiver instantanée.
-
-### 2. 🛡️ Sécurité & Sentinel Anti-Fraude
-- **Authentification Sécurisée PBKDF2 + JWT** : Hash NIST 100 000 itérations avec sel cryptographique, tokens HMAC-SHA256 auto-signés sans dépendances externes.
-- **Protection Anti-Speedhack** : Détection des validations automatisées anormalement rapides (< 3 secondes).
-- **Anti-Doublon d'Images & Preuves** : Empreinte de hachage SHA-256 sur les captures d'écran empêchant la réutilisation de la même preuve.
-- **Score de Confiance Sentinel (0 - 100%)** : Ajustement dynamique de la réputation de l'utilisateur avec dégradation automatique en cas de fraude.
-- **Système de Frappes (Strikes)** : Suspension automatique des tricheurs récidivistes.
-
-### 3. ⚙️ Moteur de Distribution & Base de Données
-- **Base de Données Relationnelle SQLite WAL** : Concurrence d'accès élevée, transactions ACID sans aucune perte de données.
-- **Grand Livre Comptable (Ledger)** : Traçabilité absolue de chaque centime (crédit travailleur, commission parrain, débit annonceur).
+L-MARCHANDE est une plateforme autonome de micro-tâches et d'engagement social construite avec **FastAPI**, **SQLite WAL** et un frontend natif haute performance sans dépendances CDN bloquantes.
 
 ---
 
-## 🚀 Démarrage Rapide
+## ⚡ Fonctionnalités & Sécurité
+
+### 1. 🌐 Frontend & Expérience Utilisateur
+- **Interface Sombre & Vert Clair** : CSS et JavaScript locaux sans dépendance CDN externe, thème sombre avec accents vert clair (`#22c55e` / `#4ade80`).
+- **Missions Réseaux Sociaux** : Filtres par réseau (Instagram, Telegram, YouTube, TikTok, Twitter/X, Surf Web, etc.), réservation temporisée (25 minutes) et reprise encadrée après abandon/rejet.
+- **Soumission & Revue des Tâches** : Les soumissions (`/api-check`, `/submit-proof`) passent au statut `submitted` et sont validées par l'administrateur ou l'annonceur propriétaire avant tout versement.
+- **Espace Annonceur** : Création et annulation de campagnes **100% atomiques** (`BEGIN IMMEDIATE`) avec marge plateforme (40%), validation anti-SSRF/XSS des URLs et remboursement du budget non consommé lors de l'annulation.
+- **Panneau d'Administration (`/admin`)** : Supervision globale, validation des tâches soumises, approbation des dépôts/retraits, gestion des utilisateurs (Bannir/Réactiver avec révocation immédiate des sessions) et journal d'audit.
+
+### 2. 💳 Portefeuille, Dépôts & Retraits en Séquestre
+- **Dépôts (`POST /api/wallet/deposit`)** : Crée une **intention de dépôt** (`status = 'pending'`) sans créditer le solde directement.
+  - Confirmation automatique possible via **webhook signé HMAC-SHA256** (`POST /api/wallet/webhook/deposit`, clé `L_MARCHANDE_WEBHOOK_SECRET` distincte de la clé JWT, idempotence `event_id` + `payload_hash`, contrôle strict du montant et de la devise).
+  - Confirmation manuelle par administrateur (`POST /api/admin/deposits/{tx_id}/approve`) avec référence externe vérifiable (`provider_ref`).
+- **Retraits (`POST /api/wallet/withdraw`)** : Place les fonds en **séquestre (`hold_balance`)** avec statut `pending`.
+  - Paiement ou rejet par administrateur (`/api/admin/withdrawals/{tx_id}/approve` avec `payout_reference` obligatoire, ou `/reject` avec remboursement atomique vers `balance`).
+
+### 3. 🛡️ Sécurité Applicative & Base de Données
+- **Mots de passe & JWT** : Hash PBKDF2-HMAC-SHA256 (100 000 itérations) et JWT HMAC-SHA256 avec révocation de session par `token_version` (déconnexion, changement de mot de passe, bannissement).
+- **Secret de production obligatoire** : En mode production (`L_MARCHANDE_ENV=production`), `L_MARCHANDE_SECRET` (`>= 32` caractères aléatoires) doit être défini dans l'environnement (`.env`).
+- **Protection CSRF & CORS** : Origines CORS restreintes (`L_MARCHANDE_CORS_ORIGINS`) et middleware CSRF vérifiant exactement schéma, hôte et port (`Origin`/`Referer`) sur toutes les requêtes mutantes authentifiées par cookie.
+- **Contrôle d'accès serveur** : Vérification des rôles (`worker`, `advertiser`, `admin`) côté API et sur les routes HTML (`/admin`, routes applicatives), avec liste positive pour les fichiers statiques et blocage des traversées encodées.
+- **Migrations SQLite versionnées** : Suivi via `schema_migrations`, contrainte `CHECK(role IN ('worker','advertiser','admin'))` et journalisation d'audit (`audit_logs`).
+
+---
+
+## 🚀 Démarrage Rapide (Local)
 
 ### Prérequis
 - Python 3.10+
-- Dépendances requises : `fastapi`, `uvicorn`, `pydantic`, `python-multipart`, `requests`
+- Dépendances : `pip install -r backend/requirements.txt`
 
-### Lancement en 1 Commande :
-Dans le dossier du projet :
+### Lancement :
 ```bash
 python run_server.py
 ```
-Le serveur démarrera automatiquement sur **`http://localhost:8000`** et ouvrira votre navigateur par défaut.
+Le serveur démarre sur **`http://localhost:8000`** (documentation OpenAPI sur `http://localhost:8000/docs`).
 
 ---
 
 ## 🔑 Comptes de Démonstration Pré-configurés
-
-La base de données est livrée avec des comptes démo prêts à l'emploi (boutons de connexion 1-clic disponibles sur la page de connexion) :
 
 | Rôle | Identifiant / Email | Mot de Passe | Solde Initial |
 | :--- | :--- | :--- | :--- |
@@ -56,34 +54,19 @@ La base de données est livrée avec des comptes démo prêts à l'emploi (bouto
 
 ---
 
-## 📡 Spécification de l'API REST (Documentation Swagger)
-
-Lorsque le serveur est en cours d'exécution, la documentation interactive Swagger est accessible sur :
-👉 **`http://localhost:8000/docs`**
-
-### Principaux Endpoints :
-- `POST /api/auth/register` : Inscription d'un nouvel utilisateur ou annonceur.
-- `POST /api/auth/login` : Connexion et obtention du token JWT Bearer.
-- `GET /api/auth/me` : Données de session, solde et statut.
-- `GET /api/tasks` : Liste filtrée des missions disponibles.
-- `POST /api/tasks/{campaign_id}/start` : Réservation d'une mission (délai de 25 min).
-- `POST /api/tasks/{execution_id}/api-check` : Validation instantanée de la mission et versement des gains.
-- `GET /api/tasks/my/list` : Historique des missions complétées ou en cours.
-- `GET /api/campaigns` & `POST /api/campaigns` : Gestion des campagnes annonceurs.
-- `GET /api/profile/wallet` : Consultation du grand livre comptable.
-- `POST /api/wallet/deposit` & `POST /api/wallet/withdraw` : Flux financiers.
-- `GET /api/referrals` : Tableau de bord parrainage et commissions.
-- `GET /api/admin/stats` & `GET /api/admin/users` : Administration globale.
-
----
-
 ## 🐳 Déploiement en Production (Docker)
 
-Pour déployer L-MARCHANDE sur un VPS ou serveur Cloud en un clic :
-```bash
-docker-compose up -d --build
-```
-Le conteneur isolera automatiquement la base de données dans un volume persistant et exposera le port `8000`.
+1. Copiez `.env.example` vers `.env` et générez des secrets forts (au moins 32 caractères aléatoires) :
+   ```bash
+   cp .env.example .env
+   python -c "import secrets; print('L_MARCHANDE_SECRET=' + secrets.token_hex(32))"
+   python -c "import secrets; print('L_MARCHANDE_WEBHOOK_SECRET=' + secrets.token_hex(32))"
+   ```
+2. Définissez `L_MARCHANDE_ENV=production` et vos origines dans `L_MARCHANDE_CORS_ORIGINS`.
+3. Démarrez le conteneur :
+   ```bash
+   docker-compose up -d --build
+   ```
 
 ---
 © 2026 **L-MARCHANDE** · Tous droits réservés.
