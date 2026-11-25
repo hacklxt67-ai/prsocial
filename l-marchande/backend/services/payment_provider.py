@@ -1,5 +1,7 @@
 import os
 import re
+import hmac
+import hashlib
 import time
 import json
 import urllib.request
@@ -71,6 +73,38 @@ def compute_usd_conversion(amount_currency: Decimal, currency: str, method: str)
     net_usd = (gross_usd - fee_usd).quantize(QUANT_6, rounding=ROUND_HALF_UP)
     return net_usd, rate, fee_usd
 
+def get_provider_config() -> Dict[str, Any]:
+    sandbox = os.environ.get("NOWPAYMENTS_SANDBOX", "").strip() in ("1", "true", "yes")
+    default_url = "https://api-sandbox.nowpayments.io/v1" if sandbox else "https://api.nowpayments.io/v1"
+    api_url = (os.environ.get("L_MARCHANDE_PROVIDER_API_URL") or os.environ.get("NOWPAYMENTS_API_URL") or "").strip()
+    api_key = (os.environ.get("L_MARCHANDE_PROVIDER_API_KEY") or os.environ.get("NOWPAYMENTS_API_KEY") or "").strip()
+    if api_key and not api_url:
+        api_url = default_url
+    ipn_secret = (os.environ.get("NOWPAYMENTS_IPN_SECRET") or os.environ.get("L_MARCHANDE_WEBHOOK_SECRET") or "").strip()
+    auth_token = os.environ.get("NOWPAYMENTS_AUTH_TOKEN", "").strip()
+    email = os.environ.get("NOWPAYMENTS_EMAIL", "").strip()
+    password = os.environ.get("NOWPAYMENTS_PASSWORD", "").strip()
+    is_prod = os.environ.get("L_MARCHANDE_ENV", "").strip().lower() == "production"
+    return {
+        "api_url": api_url.rstrip("/"),
+        "api_key": api_key,
+        "ipn_secret": ipn_secret,
+        "auth_token": auth_token,
+        "email": email,
+        "password": password,
+        "is_prod": is_prod,
+        "configured": bool(api_url and api_key),
+    }
+
+def _http_json(method: str, url: str, headers: Dict[str, str], payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    body = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req_headers = {"Accept": "application/json", **headers}
+    if body is not None:
+        req_headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=body, headers=req_headers, method=method)
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
 def verify_webhook_timestamp(ts_header: Optional[str], max_skew_sec: int = 300) -> Tuple[bool, str]:
     is_prod = os.environ.get("L_MARCHANDE_ENV", "").strip().lower() == "production"
     if not ts_header:
@@ -85,34 +119,146 @@ def verify_webhook_timestamp(ts_header: Optional[str], max_skew_sec: int = 300) 
         return False, "Horodatage webhook hors fenêtre anti-rejeu (±300s)."
     return True, ""
 
-def verify_external_deposit_with_provider(provider_ref: str, expected_amount: Decimal, expected_currency: str) -> Tuple[bool, str]:
-    """
-    Vérifie la confirmation réelle auprès de l'API du prestataire si configurée.
-    En production (L_MARCHANDE_ENV=production), refuse tout webhook si aucun prestataire externe n'est configuré.
-    """
-    api_url = os.environ.get("L_MARCHANDE_PROVIDER_API_URL", "").strip()
-    api_key = os.environ.get("L_MARCHANDE_PROVIDER_API_KEY", "").strip()
-    is_prod = os.environ.get("L_MARCHANDE_ENV", "").strip().lower() == "production"
+def verify_nowpayments_ipn_signature(payload: Dict[str, Any], sig_header: str, secret: str) -> bool:
+    """Vérifie la signature HMAC-SHA512 officielle de NOWPayments sur JSON trié."""
+    canonical = json.dumps(payload, separators=(",", ":"), sort_keys=True)
+    expected = hmac.new(secret.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha512).hexdigest()
+    return hmac.compare_digest(expected, (sig_header or "").strip().lower())
 
-    if not api_url or not api_key:
-        if is_prod:
+def create_provider_deposit_intent(
+    tx_id: int,
+    amount_currency: Decimal,
+    currency: str,
+    method: str,
+    reference_id: str,
+    ipn_callback_url: str = "",
+) -> Tuple[bool, Dict[str, Any], str]:
+    """Crée une facture NOWPayments (POST /invoice) si le prestataire est configuré."""
+    cfg = get_provider_config()
+    if not cfg["configured"]:
+        if cfg["is_prod"]:
+            return False, {}, "Prestataire NOWPayments non configuré en production."
+        return True, {"provider_intent_id": reference_id, "invoice_url": ""}, "local_sandbox"
+
+    payload = {
+        "price_amount": float(amount_currency),
+        "price_currency": "usd" if currency.upper() == "USD" else "usdttrc20",
+        "pay_currency": "usdttrc20",
+        "order_id": str(tx_id),
+        "order_description": f"L-Marchande Deposit #{tx_id} ({reference_id})",
+    }
+    if ipn_callback_url:
+        payload["ipn_callback_url"] = ipn_callback_url
+    try:
+        data = _http_json("POST", f"{cfg['api_url']}/invoice", {"x-api-key": cfg["api_key"]}, payload)
+        return True, {
+            "provider_intent_id": str(data.get("id") or reference_id),
+            "invoice_url": str(data.get("invoice_url") or ""),
+        }, "nowpayments_invoice_created"
+    except Exception as e:
+        return False, {}, f"Erreur création facture NOWPayments : {e}"
+
+def verify_external_deposit_with_provider(provider_ref: str, expected_amount: Decimal, expected_currency: str) -> Tuple[bool, str]:
+    """Vérifie la confirmation réelle d'un paiement dépôt via GET /payment/{provider_ref}."""
+    cfg = get_provider_config()
+    if not cfg["configured"]:
+        if cfg["is_prod"]:
             return False, "Aucun prestataire externe configuré pour vérifier la preuve de paiement en production."
         if len((provider_ref or "").strip()) < 4:
             return False, "Référence prestataire (provider_ref) manquante."
         return True, "verified_local_hmac"
 
-    url = f"{api_url.rstrip('/')}/payments/{provider_ref.strip()}"
-    req = urllib.request.Request(url, headers={"x-api-key": api_key, "Accept": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=8) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+        data = _http_json(
+            "GET",
+            f"{cfg['api_url']}/payment/{provider_ref.strip()}",
+            {"x-api-key": cfg["api_key"]},
+        )
         st = str(data.get("payment_status", "")).lower()
         if st not in ("finished", "confirmed", "paid"):
             return False, f"Statut prestataire non finalisé : {st}"
-        got_amt = to_dec(data.get("actually_paid") or data.get("pay_amount") or 0)
-        got_cur = str(data.get("pay_currency") or "").upper()
-        if got_cur != expected_currency.upper() or got_amt < expected_amount:
-            return False, f"Écart prestataire : reçu {got_amt} {got_cur}, attendu {expected_amount} {expected_currency}"
-        return True, f"provider_verified:{st}"
+
+        got_cur = str(data.get("price_currency") or data.get("pay_currency") or "").upper()
+        norm_cur = "USDT" if got_cur.startswith("USDT") else got_cur
+        exp_norm = "USDT" if expected_currency.upper().startswith("USDT") else expected_currency.upper()
+        got_amt = to_dec(data.get("actually_paid") or data.get("price_amount") or 0)
+        if norm_cur != exp_norm or got_amt < expected_amount:
+            return False, f"Écart prestataire : reçu {got_amt} {norm_cur}, attendu {expected_amount} {exp_norm}"
+        return True, f"nowpayments_verified:{st}"
     except Exception as e:
         return False, f"Échec vérification API prestataire : {e}"
+
+def _get_payout_bearer_token(cfg: Dict[str, Any]) -> Optional[str]:
+    if cfg["auth_token"]:
+        return cfg["auth_token"]
+    if cfg["email"] and cfg["password"]:
+        data = _http_json(
+            "POST",
+            f"{cfg['api_url']}/auth",
+            {"x-api-key": cfg["api_key"]},
+            {"email": cfg["email"], "password": cfg["password"]},
+        )
+        return str(data.get("token") or "")
+    return None
+
+def initiate_provider_payout(
+    tx_id: int,
+    address: str,
+    amount_usdt: Decimal,
+    ipn_callback_url: str = "",
+) -> Tuple[bool, str, str]:
+    """Déclenche un retrait automatique via NOWPayments POST /payout (sans marquer payé avant IPN/polling)."""
+    cfg = get_provider_config()
+    if not cfg["configured"]:
+        return False, "", "Prestataire NOWPayments non configuré pour les retraits automatiques."
+    ok_coord, cleaned_addr = validate_withdrawal_coordinates("crypto_usdt", address)
+    if not ok_coord:
+        return False, "", cleaned_addr
+
+    try:
+        token = _get_payout_bearer_token(cfg)
+        if not token:
+            return False, "", "Jeton d'authentification payout NOWPayments manquant."
+        withdrawal_item: Dict[str, Any] = {
+            "address": cleaned_addr,
+            "currency": "usdttrc20",
+            "amount": float(amount_usdt),
+            "unique_external_id": f"WD-{tx_id}",
+        }
+        if ipn_callback_url:
+            withdrawal_item["ipn_callback_url"] = ipn_callback_url
+        payload: Dict[str, Any] = {"withdrawals": [withdrawal_item]}
+        if ipn_callback_url:
+            payload["ipn_callback_url"] = ipn_callback_url
+        data = _http_json(
+            "POST",
+            f"{cfg['api_url']}/payout",
+            {"x-api-key": cfg["api_key"], "Authorization": f"Bearer {token}"},
+            payload,
+        )
+        batch_id = str(data.get("id") or "")
+        if not batch_id:
+            return False, "", f"Réponse payout invalide : {data}"
+        return True, batch_id, f"nowpayments_payout_dispatched:{batch_id}"
+    except Exception as e:
+        return False, "", f"Erreur lancement payout NOWPayments : {e}"
+
+def verify_external_payout_with_provider(payout_ref: str) -> Tuple[bool, str, str]:
+    """Vérifie le statut réel d'un retrait via NOWPayments GET /payout/{payout_ref}."""
+    cfg = get_provider_config()
+    if not cfg["configured"]:
+        if cfg["is_prod"]:
+            return False, "unconfigured", "Prestataire NOWPayments non configuré en production."
+        return True, "finished", "verified_local_payout"
+
+    try:
+        headers = {"x-api-key": cfg["api_key"]}
+        token = _get_payout_bearer_token(cfg)
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        data = _http_json("GET", f"{cfg['api_url']}/payout/{payout_ref.strip()}", headers)
+        withdrawals = data.get("withdrawals") or []
+        st = str((withdrawals[0].get("status") if withdrawals else data.get("status")) or "").lower()
+        return True, st, f"nowpayments_payout_status:{st}"
+    except Exception as e:
+        return False, "error", f"Échec vérification payout NOWPayments : {e}"

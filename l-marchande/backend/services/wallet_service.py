@@ -422,13 +422,13 @@ class WalletService:
             cur.execute("""
                 INSERT INTO transactions (
                     user_id, type, amount, balance_after, status, reference_id, description,
-                    currency, amount_currency, fx_rate, fee_amount, payment_method, idempotency_key
+                    currency, amount_currency, fx_rate, fee_amount, payment_method, idempotency_key, payout_address
                 )
-                VALUES (?, 'withdrawal', ?, ?, 'pending', 'PENDING_PAYOUT', ?, ?, ?, 1.0, 0.0, ?, ?)
+                VALUES (?, 'withdrawal', ?, ?, 'pending', 'PENDING_PAYOUT', ?, ?, ?, 1.0, 0.0, ?, ?, ?)
             """, (
                 user_id, float(-amt_dec), new_bal,
                 f"Retrait ({payment_method}) -> {masked}",
-                currency.upper(), float(amt_dec), payment_method, idempotency_key
+                currency.upper(), float(amt_dec), payment_method, idempotency_key, cleaned_coord
             ))
             tx_id = cur.lastrowid
 
@@ -446,19 +446,36 @@ class WalletService:
             conn.close()
 
     @classmethod
-    def mark_withdrawal_processing(cls, tx_id: int, actor_id: int, ip_address: str = "127.0.0.1") -> Tuple[bool, str]:
+    def mark_withdrawal_processing(
+        cls,
+        tx_id: int,
+        actor_id: int,
+        payout_reference: str = "",
+        provider_response: str = "sent_to_provider",
+        ip_address: str = "127.0.0.1",
+    ) -> Tuple[bool, str]:
+        """Passe un retrait pending -> processing avant/après soumission au prestataire."""
         conn = get_db_connection()
         try:
             cur = conn.cursor()
             cur.execute("BEGIN IMMEDIATE;")
-            cur.execute("UPDATE transactions SET status = 'processing' WHERE id = ? AND type = 'withdrawal' AND status = 'pending'", (tx_id,))
+            if payout_reference.strip():
+                cur.execute(
+                    "UPDATE transactions SET status = 'processing', reference_id = ?, reconciliation_notes = ? WHERE id = ? AND type = 'withdrawal' AND status = 'pending'",
+                    (payout_reference.strip(), provider_response.strip(), tx_id)
+                )
+            else:
+                cur.execute(
+                    "UPDATE transactions SET status = 'processing', reconciliation_notes = ? WHERE id = ? AND type = 'withdrawal' AND status = 'pending'",
+                    (provider_response.strip(), tx_id)
+                )
             if cur.rowcount != 1:
                 conn.rollback()
                 return False, "Retrait introuvable ou non au statut 'pending'."
             cur.execute("""
                 INSERT INTO audit_logs (actor_id, action, target_type, target_id, details, ip_address)
-                VALUES (?, 'withdrawal_processing', 'withdrawal', ?, 'sent_to_provider', ?)
-            """, (actor_id, tx_id, ip_address))
+                VALUES (?, 'withdrawal_processing', 'withdrawal', ?, ?, ?)
+            """, (actor_id, tx_id, f"ref={payout_reference.strip() or '-'} {provider_response.strip()}", ip_address))
             conn.commit()
             return True, f"Retrait #{tx_id} passé en traitement ('processing')."
         except Exception as e:

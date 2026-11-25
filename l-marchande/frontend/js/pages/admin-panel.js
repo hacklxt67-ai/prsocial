@@ -86,7 +86,8 @@ Router.register('admin', async (app) => {
               <div style="display:flex;align-items:center;justify-content:space-between;padding:8px 0;border-bottom:1px solid var(--border)">
                 <div><b>#${w.id}</b> · User #${w.user_id} · <span style="color:#f59e0b">$${Math.abs(Number(w.amount)).toFixed(2)}</span><div style="font-size:11px;color:var(--text-muted)">${esc(w.description)}</div></div>
                 <div style="display:flex;gap:6px">
-                  <button class="btn btn-primary btn-sm" onclick="admApproveWd(${w.id})">Payer</button>
+                  ${w.status === 'pending' ? `<button class="btn btn-primary btn-sm" onclick="admDispatchWd(${w.id})">Payer API</button>` : `<button class="btn btn-primary btn-sm" onclick="admSyncWd(${w.id})">Sync API</button>`}
+                  <button class="btn btn-sm" onclick="admApproveWd(${w.id})">Confirmer</button>
                   <button class="btn btn-sm" style="background:#ef4444;color:#fff" onclick="admRejectWd(${w.id})">Rejeter</button>
                 </div>
               </div>`).join('') : '<p style="color:var(--text-muted);margin:0">Aucun retrait en attente.</p>'}
@@ -146,6 +147,15 @@ Router.register('admin', async (app) => {
       });
       showToast(r.message || 'Validé', 'success'); loadAdmin();
     } catch (e) { showToast(e.message, 'error'); }
+  };
+  window.admDispatchWd = async (id) => {
+    if (!confirm(`Lancer le paiement automatique via NOWPayments pour le retrait #${id} ?`)) return;
+    try { const r = await API.request('POST', `/admin/withdrawals/${id}/dispatch`, {}); showToast(r.message || 'Envoyé au prestataire', 'success'); loadAdmin(); }
+    catch (e) { showToast(e.message, 'error'); }
+  };
+  window.admSyncWd = async (id) => {
+    try { const r = await API.request('POST', `/admin/withdrawals/${id}/sync`, {}); showToast(r.message || 'Statut synchronisé', 'info'); loadAdmin(); }
+    catch (e) { showToast(e.message, 'error'); }
   };
   window.admApproveWd = async (id) => {
     const ref = prompt('Référence de versement (payout_reference, min 6 car.) :');
