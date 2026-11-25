@@ -212,6 +212,22 @@ def init_db():
         );
         """)
 
+        # Protection append-only sur audit_logs (aucune modification ou suppression possible)
+        cur.execute("""
+        CREATE TRIGGER IF NOT EXISTS trg_audit_no_update
+        BEFORE UPDATE ON audit_logs
+        BEGIN
+            SELECT RAISE(ABORT, 'audit_logs is append-only');
+        END;
+        """)
+        cur.execute("""
+        CREATE TRIGGER IF NOT EXISTS trg_audit_no_delete
+        BEFORE DELETE ON audit_logs
+        BEGIN
+            SELECT RAISE(ABORT, 'audit_logs is append-only');
+        END;
+        """)
+
         cur.execute("""
         CREATE TABLE IF NOT EXISTS schema_migrations (
             version INTEGER PRIMARY KEY,
@@ -234,12 +250,25 @@ def init_db():
             "ALTER TABLE users ADD COLUMN reset_expires_at TIMESTAMP",
             "ALTER TABLE users ADD COLUMN token_version INTEGER DEFAULT 1",
             "ALTER TABLE transactions ADD COLUMN currency TEXT DEFAULT 'USD'",
+            "ALTER TABLE transactions ADD COLUMN amount_currency REAL",
+            "ALTER TABLE transactions ADD COLUMN fx_rate REAL DEFAULT 1.0",
+            "ALTER TABLE transactions ADD COLUMN fee_amount REAL DEFAULT 0.0",
+            "ALTER TABLE transactions ADD COLUMN payment_method TEXT",
+            "ALTER TABLE transactions ADD COLUMN idempotency_key TEXT",
+            "ALTER TABLE transactions ADD COLUMN expires_at TIMESTAMP",
+            "ALTER TABLE transactions ADD COLUMN reconciliation_notes TEXT",
             "ALTER TABLE webhook_events ADD COLUMN payload_hash TEXT",
         ):
             try:
                 cur.execute(col_sql)
             except sqlite3.OperationalError:
                 pass
+
+        cur.execute("""
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_tx_user_idempotency
+        ON transactions(user_id, type, idempotency_key)
+        WHERE idempotency_key IS NOT NULL;
+        """)
 
         conn.commit()
         _run_migrations(conn)

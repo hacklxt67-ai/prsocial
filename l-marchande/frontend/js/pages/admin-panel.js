@@ -75,8 +75,8 @@ Router.register('admin', async (app) => {
             <h3 style="margin:0 0 12px;font-size:15px">Dépôts en attente (${deposits.length})</h3>
             ${deposits.length ? deposits.map(d => `
               <div style="display:flex;align-items:center;justify-content:space-between;padding:8px 0;border-bottom:1px solid var(--border)">
-                <div><b>#${d.id}</b> · User #${d.user_id} · <span style="color:#22c55e">$${Number(d.amount).toFixed(2)}</span><div style="font-size:11px;color:var(--text-muted)">${esc(d.reference_id)}</div></div>
-                <button class="btn btn-primary btn-sm" onclick="admApproveDep(${d.id})">Valider</button>
+                <div><b>#${d.id}</b> · User #${d.user_id} · <span style="color:#22c55e">$${Number(d.amount).toFixed(2)}</span> (${esc(d.currency || 'USD')} ${Number(d.amount_currency || d.amount).toFixed(2)})<div style="font-size:11px;color:var(--text-muted)">${esc(d.reference_id)}</div></div>
+                <button class="btn btn-primary btn-sm" onclick="admApproveDep(${d.id}, ${Number(d.amount_currency || d.amount)}, '${esc(d.currency || 'USD')}')">Valider</button>
               </div>`).join('') : '<p style="color:var(--text-muted);margin:0">Aucun dépôt en attente.</p>'}
           </div>
 
@@ -129,17 +129,36 @@ Router.register('admin', async (app) => {
     try { const r = await API.request('POST', `/admin/tasks/${id}/approve`, {}); showToast(r.message || 'Approuvé', 'success'); loadAdmin(); }
     catch (e) { showToast(e.message, 'error'); }
   };
-  window.admApproveDep = async (id) => {
+  window.admApproveDep = async (id, defaultAmt, defaultCur) => {
     const ref = prompt('Référence externe de paiement (min 6 car.) :');
     if (!ref) return;
-    try { const r = await API.request('POST', `/admin/deposits/${id}/approve?provider_ref=${encodeURIComponent(ref)}`, {}); showToast(r.message || 'Validé', 'success'); loadAdmin(); }
-    catch (e) { showToast(e.message, 'error'); }
+    const amtStr = prompt('Montant réellement reçu :', String(defaultAmt || ''));
+    if (!amtStr) return;
+    const cur = (prompt('Devise reçue (USD, USDT, EUR, MGA) :', defaultCur || 'USD') || 'USD').trim().toUpperCase();
+    const notes = prompt('Notes de rapprochement (min 6 car.) :', `Rapprochement manuel relevé ${ref}`);
+    if (!notes) return;
+    try {
+      const r = await API.request('POST', `/admin/deposits/${id}/approve`, {
+        provider_ref: ref.trim(),
+        received_amount: Number(amtStr),
+        received_currency: cur,
+        reconciliation_notes: notes.trim()
+      });
+      showToast(r.message || 'Validé', 'success'); loadAdmin();
+    } catch (e) { showToast(e.message, 'error'); }
   };
   window.admApproveWd = async (id) => {
     const ref = prompt('Référence de versement (payout_reference, min 6 car.) :');
     if (!ref) return;
-    try { const r = await API.request('POST', `/admin/withdrawals/${id}/approve?payout_reference=${encodeURIComponent(ref)}`, {}); showToast(r.message || 'Payé', 'success'); loadAdmin(); }
-    catch (e) { showToast(e.message, 'error'); }
+    const resp = prompt('Confirmation / réponse du prestataire (min 4 car.) :', `PAID:${ref.trim()}`);
+    if (!resp) return;
+    try {
+      const r = await API.request('POST', `/admin/withdrawals/${id}/approve`, {
+        payout_reference: ref.trim(),
+        provider_response: resp.trim()
+      });
+      showToast(r.message || 'Payé', 'success'); loadAdmin();
+    } catch (e) { showToast(e.message, 'error'); }
   };
   window.admRejectWd = async (id) => {
     const reason = prompt('Motif du rejet :', 'Refusé par administrateur') || 'Refusé';

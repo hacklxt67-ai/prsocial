@@ -50,11 +50,28 @@ class TaskProofSubmitRequest(BaseModel):
     proof_data: Optional[str] = ""
 
 # --- Wallet & Finance Schemas ---
+PaymentMethodEnum = Literal["crypto_usdt", "payeer", "mobile_money", "bank_transfer"]
+CurrencyEnum = Literal["USD", "USDT", "EUR", "MGA"]
+
 class DepositRequest(BaseModel):
-    amount: float = Field(..., gt=0.0)
-    payment_method: str = "crypto_usdt"  # 'crypto_usdt', 'payeer', 'card', 'mobile_money'
+    amount: float = Field(..., ge=1.0, le=5000.0)
+    currency: CurrencyEnum = "USD"
+    payment_method: PaymentMethodEnum = "crypto_usdt"
+    idempotency_key: Optional[str] = Field(None, min_length=6, max_length=64)
 
 class WithdrawalRequest(BaseModel):
-    amount: float = Field(..., gt=0.5)
-    payment_method: str
-    account_details: str
+    amount: float = Field(..., ge=0.5, le=1000.0)
+    currency: CurrencyEnum = "USD"
+    payment_method: PaymentMethodEnum
+    account_details: str = Field(..., min_length=6, max_length=120)
+    idempotency_key: Optional[str] = Field(None, min_length=6, max_length=64)
+
+class AdminDepositApproveRequest(BaseModel):
+    provider_ref: str = Field(..., min_length=6, max_length=120)
+    received_amount: float = Field(..., gt=0.0)
+    received_currency: CurrencyEnum = "USD"
+    reconciliation_notes: str = Field(..., min_length=5, max_length=300)
+
+class AdminWithdrawalApproveRequest(BaseModel):
+    payout_reference: str = Field(..., min_length=6, max_length=120)
+    provider_response: str = Field(..., min_length=3, max_length=300)

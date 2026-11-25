@@ -1,32 +1,38 @@
-import sqlite3
+from decimal import Decimal, ROUND_HALF_UP
+from datetime import datetime, timedelta, timezone
 from typing import Optional, Dict, Any, Tuple
 from database import get_db_connection, query_one, execute_commit
+from services.payment_provider import (
+    QUANT_6, to_dec, validate_method_currency, validate_withdrawal_coordinates,
+    mask_account, compute_usd_conversion
+)
 
 class WalletService:
-    REFERRAL_RATE = 0.10  # 10% de commission parrainage à vie
+    REFERRAL_RATE = Decimal("0.10")
+    DAILY_WITHDRAWAL_LIMIT_USD = Decimal("2000.00")
+    WITHDRAWAL_COOLDOWN_SECONDS = 300  # 5 minutes
 
     @classmethod
     def credit_user(cls, user_id: int, amount: float, tx_type: str, description: str, reference_id: str = "") -> bool:
-        """Crédite le solde d'un utilisateur de manière atomique avec inscription au grand livre."""
+        """Crédite le solde d'un utilisateur de manière atomique en précision Decimal."""
+        amt = to_dec(amount)
+        if amt <= 0:
+            return False
         conn = get_db_connection()
         try:
             cur = conn.cursor()
             cur.execute("BEGIN IMMEDIATE;")
-            cur.execute("SELECT balance FROM users WHERE id = ?", (user_id,))
-            row = cur.fetchone()
+            row = cur.execute("SELECT balance FROM users WHERE id = ?", (user_id,)).fetchone()
             if not row:
                 conn.rollback()
                 return False
 
-            old_balance = float(row["balance"])
-            new_balance = round(old_balance + amount, 6)
-
+            new_balance = float((to_dec(row["balance"]) + amt).quantize(QUANT_6, rounding=ROUND_HALF_UP))
             cur.execute("UPDATE users SET balance = ? WHERE id = ?", (new_balance, user_id))
             cur.execute("""
-                INSERT INTO transactions (user_id, type, amount, balance_after, status, reference_id, description)
-                VALUES (?, ?, ?, ?, 'completed', ?, ?)
-            """, (user_id, tx_type, amount, new_balance, reference_id, description))
-
+                INSERT INTO transactions (user_id, type, amount, balance_after, status, reference_id, description, currency)
+                VALUES (?, ?, ?, ?, 'completed', ?, ?, 'USD')
+            """, (user_id, tx_type, float(amt), new_balance, reference_id, description))
             conn.commit()
             return True
         except Exception as e:
@@ -38,26 +44,25 @@ class WalletService:
 
     @classmethod
     def debit_user(cls, user_id: int, amount: float, tx_type: str, description: str, reference_id: str = "") -> bool:
-        """Débite le solde d'un utilisateur sous réserve de fonds suffisants."""
+        """Débite le solde d'un utilisateur en précision Decimal sous réserve de fonds suffisants."""
+        amt = to_dec(amount)
+        if amt <= 0:
+            return False
         conn = get_db_connection()
         try:
             cur = conn.cursor()
             cur.execute("BEGIN IMMEDIATE;")
-            cur.execute("SELECT balance FROM users WHERE id = ?", (user_id,))
-            row = cur.fetchone()
-            if not row or float(row["balance"]) < amount:
+            row = cur.execute("SELECT balance FROM users WHERE id = ?", (user_id,)).fetchone()
+            if not row or to_dec(row["balance"]) < amt:
                 conn.rollback()
                 return False
 
-            old_balance = float(row["balance"])
-            new_balance = round(old_balance - amount, 6)
-
+            new_balance = float((to_dec(row["balance"]) - amt).quantize(QUANT_6, rounding=ROUND_HALF_UP))
             cur.execute("UPDATE users SET balance = ? WHERE id = ?", (new_balance, user_id))
             cur.execute("""
-                INSERT INTO transactions (user_id, type, amount, balance_after, status, reference_id, description)
-                VALUES (?, ?, ?, ?, 'completed', ?, ?)
-            """, (user_id, tx_type, -amount, new_balance, reference_id, description))
-
+                INSERT INTO transactions (user_id, type, amount, balance_after, status, reference_id, description, currency)
+                VALUES (?, ?, ?, ?, 'completed', ?, ?, 'USD')
+            """, (user_id, tx_type, float(-amt), new_balance, reference_id, description))
             conn.commit()
             return True
         except Exception as e:
@@ -66,34 +71,6 @@ class WalletService:
             return False
         finally:
             conn.close()
-
-    @classmethod
-    def process_task_reward(cls, worker_id: int, reward: float, task_id: int) -> bool:
-        """Distribue la rémunération au travailleur et calcule la commission du parrain."""
-        success = cls.credit_user(
-            user_id=worker_id,
-            amount=reward,
-            tx_type="task_reward",
-            description=f"Rémunération Mission #{task_id}",
-            reference_id=str(task_id)
-        )
-        if not success:
-            return False
-
-        user = query_one("SELECT referred_by FROM users WHERE id = ?", (worker_id,))
-        if user and user["referred_by"]:
-            sponsor_id = user["referred_by"]
-            commission = round(reward * cls.REFERRAL_RATE, 6)
-            if commission > 0.000001:
-                cls.credit_user(
-                    user_id=sponsor_id,
-                    amount=commission,
-                    tx_type="referral_commission",
-                    description=f"Commission 10% Filleul #{worker_id} (Mission #{task_id})",
-                    reference_id=str(task_id)
-                )
-
-        return True
 
     @classmethod
     def create_campaign_atomic(
@@ -110,30 +87,30 @@ class WalletService:
         total_budget: float,
     ) -> Tuple[bool, Optional[int], str]:
         """Crée la campagne, débite l'annonceur et journalise la transaction en une seule transaction atomique."""
-        if total_budget <= 0 or target_quantity <= 0 or reward_per_action <= 0:
+        budget_dec = to_dec(total_budget)
+        if budget_dec <= 0 or target_quantity <= 0 or to_dec(reward_per_action) <= 0:
             return False, None, "Paramètres budgétaires invalides."
         conn = get_db_connection()
         try:
             cur = conn.cursor()
             cur.execute("BEGIN IMMEDIATE;")
-            cur.execute("SELECT balance FROM users WHERE id = ?", (advertiser_id,))
-            row = cur.fetchone()
-            if not row or float(row["balance"]) < total_budget:
+            row = cur.execute("SELECT balance FROM users WHERE id = ?", (advertiser_id,)).fetchone()
+            if not row or to_dec(row["balance"]) < budget_dec:
                 conn.rollback()
-                return False, None, f"Solde insuffisant. Budget requis : ${total_budget:.4f}"
+                return False, None, f"Solde insuffisant. Budget requis : ${float(budget_dec):.4f}"
 
-            new_balance = round(float(row["balance"]) - total_budget, 6)
+            new_balance = float((to_dec(row["balance"]) - budget_dec).quantize(QUANT_6, rounding=ROUND_HALF_UP))
             cur.execute("UPDATE users SET balance = ? WHERE id = ?", (new_balance, advertiser_id))
             cur.execute("""
                 INSERT INTO campaigns (advertiser_id, title, description, platform, action_type, target_url, reward_per_action, cost_per_action, target_quantity, total_budget, remaining_budget, status)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')
-            """, (advertiser_id, title, description, platform, action_type, target_url, reward_per_action, cost_per_action, target_quantity, total_budget, total_budget))
+            """, (advertiser_id, title, description, platform, action_type, target_url, reward_per_action, cost_per_action, target_quantity, float(budget_dec), float(budget_dec)))
             camp_id = cur.lastrowid
 
             cur.execute("""
-                INSERT INTO transactions (user_id, type, amount, balance_after, status, reference_id, description)
-                VALUES (?, 'campaign_funding', ?, ?, 'completed', ?, ?)
-            """, (advertiser_id, -total_budget, new_balance, f"camp:{camp_id}", f"Financement Campagne #{camp_id} : {title} ({target_quantity} actions)"))
+                INSERT INTO transactions (user_id, type, amount, balance_after, status, reference_id, description, currency)
+                VALUES (?, 'campaign_funding', ?, ?, 'completed', ?, ?, 'USD')
+            """, (advertiser_id, float(-budget_dec), new_balance, f"camp:{camp_id}", f"Financement Campagne #{camp_id} : {title} ({target_quantity} actions)"))
 
             conn.commit()
             return True, camp_id, "Campagne créée et déployée avec succès !"
@@ -167,7 +144,6 @@ class WalletService:
                 conn.rollback()
                 return False, 400, 0.0, f"Impossible d'annuler une campagne au statut '{camp['status']}'."
 
-            # Abandonner les tâches simplement réservées ('claimed')
             cur.execute("""
                 UPDATE task_executions
                 SET status = 'abandoned',
@@ -175,40 +151,39 @@ class WalletService:
                 WHERE campaign_id = ? AND status = 'claimed'
             """, (campaign_id,))
 
-            # Réserver le budget nécessaire pour les tâches déjà soumises ('submitted')
             submitted_cnt = cur.execute(
                 "SELECT COUNT(*) FROM task_executions WHERE campaign_id = ? AND status = 'submitted'",
                 (campaign_id,)
             ).fetchone()[0]
-            reserved = round(float(submitted_cnt) * float(camp["cost_per_action"]), 6)
-            rem = float(camp["remaining_budget"])
-            refund = max(0.0, round(rem - reserved, 6))
+            reserved = (Decimal(submitted_cnt) * to_dec(camp["cost_per_action"])).quantize(QUANT_6, rounding=ROUND_HALF_UP)
+            rem = to_dec(camp["remaining_budget"])
+            refund_dec = max(Decimal("0"), (rem - reserved).quantize(QUANT_6, rounding=ROUND_HALF_UP))
 
             cur.execute(
                 "UPDATE campaigns SET status = 'cancelled', remaining_budget = ? WHERE id = ? AND status IN ('active', 'paused')",
-                (min(rem, reserved), campaign_id)
+                (float(min(rem, reserved)), campaign_id)
             )
             if cur.rowcount != 1:
                 conn.rollback()
                 return False, 400, 0.0, "Conflit lors de l'annulation."
 
-            if refund > 0.0:
+            if refund_dec > Decimal("0"):
                 adv = cur.execute("SELECT balance FROM users WHERE id = ?", (camp["advertiser_id"],)).fetchone()
                 if adv:
-                    new_bal = round(float(adv["balance"]) + refund, 6)
+                    new_bal = float((to_dec(adv["balance"]) + refund_dec).quantize(QUANT_6, rounding=ROUND_HALF_UP))
                     cur.execute("UPDATE users SET balance = ? WHERE id = ?", (new_bal, camp["advertiser_id"]))
                     cur.execute("""
-                        INSERT INTO transactions (user_id, type, amount, balance_after, status, reference_id, description)
-                        VALUES (?, 'campaign_refund', ?, ?, 'completed', ?, ?)
-                    """, (camp["advertiser_id"], refund, new_bal, f"camp:{campaign_id}", f"Remboursement annulation Campagne #{campaign_id}"))
+                        INSERT INTO transactions (user_id, type, amount, balance_after, status, reference_id, description, currency)
+                        VALUES (?, 'campaign_refund', ?, ?, 'completed', ?, ?, 'USD')
+                    """, (camp["advertiser_id"], float(refund_dec), new_bal, f"camp:{campaign_id}", f"Remboursement annulation Campagne #{campaign_id}"))
 
             cur.execute("""
                 INSERT INTO audit_logs (actor_id, action, target_type, target_id, details, ip_address)
                 VALUES (?, 'campaign_cancelled', 'campaign', ?, ?, ?)
-            """, (actor_id, campaign_id, f"refund={refund:.4f} submitted_reserved={reserved:.4f}", ip_address))
+            """, (actor_id, campaign_id, f"refund={float(refund_dec):.4f} submitted_reserved={float(reserved):.4f}", ip_address))
 
             conn.commit()
-            return True, 200, refund, f"Campagne #{campaign_id} annulée. Remboursement : ${refund:.4f}."
+            return True, 200, float(refund_dec), f"Campagne #{campaign_id} annulée. Remboursement : ${float(refund_dec):.4f}."
         except Exception as e:
             conn.rollback()
             return False, 500, 0.0, str(e)
@@ -216,17 +191,74 @@ class WalletService:
             conn.close()
 
     @classmethod
-    def create_pending_deposit(cls, user_id: int, amount: float, payment_method: str, reference_id: str, currency: str = "USD") -> Optional[int]:
-        """Enregistre une intention de dépôt en attente de confirmation prestataire/admin (sans créditer le solde)."""
-        if amount <= 0:
-            return None
-        user = query_one("SELECT balance FROM users WHERE id = ?", (user_id,))
-        if not user:
-            return None
-        return execute_commit("""
-            INSERT INTO transactions (user_id, type, amount, balance_after, status, reference_id, description, currency)
-            VALUES (?, 'deposit', ?, ?, 'pending', ?, ?, ?)
-        """, (user_id, round(amount, 4), float(user["balance"]), reference_id, f"Dépôt en attente ({payment_method.upper()})", currency.upper()))
+    def create_pending_deposit(
+        cls,
+        user_id: int,
+        amount: float,
+        currency: str,
+        payment_method: str,
+        reference_id: str,
+        idempotency_key: Optional[str] = None,
+        ip_address: str = "127.0.0.1",
+    ) -> Tuple[bool, Optional[Dict[str, Any]], str, bool]:
+        """Crée une intention de dépôt idempotente avec devise, taux FX, frais et expiration (+60 min)."""
+        amt_cur = to_dec(amount)
+        if amt_cur <= 0:
+            return False, None, "Montant invalide.", False
+        ok_mc, err_mc = validate_method_currency(payment_method, currency)
+        if not ok_mc:
+            return False, None, err_mc, False
+
+        net_usd, fx_rate, fee_usd = compute_usd_conversion(amt_cur, currency, payment_method)
+        if net_usd <= 0:
+            return False, None, "Montant net après frais insuffisant.", False
+
+        expires_at = (datetime.now(timezone.utc) + timedelta(minutes=60)).isoformat()
+        conn = get_db_connection()
+        try:
+            cur = conn.cursor()
+            cur.execute("BEGIN IMMEDIATE;")
+            if idempotency_key:
+                existing = cur.execute(
+                    "SELECT * FROM transactions WHERE user_id = ? AND type = 'deposit' AND idempotency_key = ?",
+                    (user_id, idempotency_key)
+                ).fetchone()
+                if existing:
+                    conn.rollback()
+                    return True, dict(existing), "Intention de dépôt existante (idempotent).", True
+
+            u = cur.execute("SELECT balance FROM users WHERE id = ?", (user_id,)).fetchone()
+            if not u:
+                conn.rollback()
+                return False, None, "Utilisateur introuvable.", False
+
+            cur.execute("""
+                INSERT INTO transactions (
+                    user_id, type, amount, balance_after, status, reference_id, description,
+                    currency, amount_currency, fx_rate, fee_amount, payment_method, idempotency_key, expires_at
+                )
+                VALUES (?, 'deposit', ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                user_id, float(net_usd), float(u["balance"]), reference_id,
+                f"Dépôt en attente ({payment_method.upper()} {float(amt_cur)} {currency.upper()})",
+                currency.upper(), float(amt_cur), float(fx_rate), float(fee_usd),
+                payment_method, idempotency_key, expires_at
+            ))
+            tx_id = cur.lastrowid
+            tx_row = cur.execute("SELECT * FROM transactions WHERE id = ?", (tx_id,)).fetchone()
+
+            cur.execute("""
+                INSERT INTO audit_logs (actor_id, action, target_type, target_id, details, ip_address)
+                VALUES (?, 'deposit_intent_created', 'deposit', ?, ?, ?)
+            """, (user_id, tx_id, f"net_usd={float(net_usd):.4f} orig={float(amt_cur)} {currency.upper()} method={payment_method}", ip_address))
+
+            conn.commit()
+            return True, dict(tx_row), "Intention de dépôt créée.", False
+        except Exception as e:
+            conn.rollback()
+            return False, None, str(e), False
+        finally:
+            conn.close()
 
     @classmethod
     def approve_pending_deposit(
@@ -237,14 +269,14 @@ class WalletService:
         payload_hash: Optional[str] = None,
         expected_amount: Optional[float] = None,
         expected_currency: Optional[str] = None,
+        reconciliation_notes: str = "",
         actor_id: Optional[int] = None,
         ip_address: str = "127.0.0.1",
     ) -> Tuple[bool, str, bool, bool]:
-        """Valide un dépôt en attente de façon atomique, idempotente (webhook_events) et auditée.
-        Retourne: (ok, message, idempotent_replay, conflict_409)
-        """
-        if not event_id and len((provider_ref or "").strip()) < 6:
-            return False, "Référence externe vérifiable (provider_ref >= 6 car.) requise.", False, False
+        """Valide un dépôt en attente (webhook ou rapprochement admin documenté) de façon atomique et idempotente."""
+        if not event_id:
+            if len((provider_ref or "").strip()) < 6 or len((reconciliation_notes or "").strip()) < 5:
+                return False, "Rapprochement documenté requis (provider_ref >= 6 car. et notes >= 5 car.).", False, False
         conn = get_db_connection()
         try:
             cur = conn.cursor()
@@ -258,8 +290,7 @@ class WalletService:
                         return False, f"Conflit : event_id {event_id} déjà utilisé avec un contenu différent.", False, True
                     return True, f"Événement webhook {event_id} déjà traité (idempotent).", True, False
 
-            cur.execute("SELECT * FROM transactions WHERE id = ? AND type = 'deposit'", (tx_id,))
-            tx = cur.fetchone()
+            tx = cur.execute("SELECT * FROM transactions WHERE id = ? AND type = 'deposit'", (tx_id,)).fetchone()
             if not tx:
                 conn.rollback()
                 return False, "Transaction de dépôt introuvable.", False, False
@@ -267,27 +298,32 @@ class WalletService:
                 conn.rollback()
                 return False, f"Dépôt déjà traité (statut: {tx['status']}).", False, False
 
-            tx_currency = (tx["currency"] or "USD").upper() if "currency" in tx.keys() else "USD"
+            # Séparation des responsabilités : un admin ne peut pas auto-approuver son propre dépôt
+            if not event_id and actor_id and actor_id == tx["user_id"]:
+                conn.rollback()
+                return False, "Séparation des responsabilités : auto-approbation interdite.", False, False
+
+            tx_currency = (tx["currency"] or "USD").upper()
+            tx_orig_amt = to_dec(tx["amount_currency"] if tx["amount_currency"] is not None else tx["amount"])
             if expected_currency is not None and expected_currency.strip().upper() != tx_currency:
                 conn.rollback()
                 return False, f"Devise invalide : attendu {tx_currency}, reçu {expected_currency}.", False, False
-
-            if expected_amount is not None and abs(float(expected_amount) - float(tx["amount"])) > 1e-6:
+            if expected_amount is not None and abs(to_dec(expected_amount) - tx_orig_amt) > Decimal("0.0001"):
                 conn.rollback()
-                return False, f"Montant invalide : attendu {float(tx['amount']):.4f}, reçu {float(expected_amount):.4f}.", False, False
+                return False, f"Montant invalide : attendu {float(tx_orig_amt):.4f} {tx_currency}, reçu {expected_amount}.", False, False
 
-            cur.execute("SELECT balance FROM users WHERE id = ?", (tx["user_id"],))
-            u = cur.fetchone()
+            u = cur.execute("SELECT balance FROM users WHERE id = ?", (tx["user_id"],)).fetchone()
             if not u:
                 conn.rollback()
                 return False, "Utilisateur introuvable.", False, False
 
-            new_bal = round(float(u["balance"]) + float(tx["amount"]), 6)
+            credit_usd = to_dec(tx["amount"])
+            new_bal = float((to_dec(u["balance"]) + credit_usd).quantize(QUANT_6, rounding=ROUND_HALF_UP))
             cur.execute("UPDATE users SET balance = ? WHERE id = ?", (new_bal, tx["user_id"]))
             ref_val = provider_ref or tx["reference_id"]
             cur.execute(
-                "UPDATE transactions SET status = 'completed', balance_after = ?, reference_id = ? WHERE id = ? AND status = 'pending'",
-                (new_bal, ref_val, tx_id)
+                "UPDATE transactions SET status = 'completed', balance_after = ?, reference_id = ?, reconciliation_notes = ? WHERE id = ? AND status = 'pending'",
+                (new_bal, ref_val, reconciliation_notes or f"webhook:{event_id}", tx_id)
             )
             if cur.rowcount != 1:
                 conn.rollback()
@@ -296,7 +332,7 @@ class WalletService:
             if event_id:
                 cur.execute(
                     "INSERT INTO webhook_events (event_id, tx_id, amount, currency, payload_hash) VALUES (?, ?, ?, ?, ?)",
-                    (event_id, tx_id, float(tx["amount"]), tx_currency, payload_hash)
+                    (event_id, tx_id, float(tx_orig_amt), tx_currency, payload_hash)
                 )
 
             cur.execute("""
@@ -306,12 +342,12 @@ class WalletService:
                 actor_id,
                 "webhook_deposit_approved" if event_id else "admin_deposit_approved",
                 tx_id,
-                f"amount={float(tx['amount']):.4f} {tx_currency} ref={ref_val} event={event_id or 'manual'}",
+                f"credited_usd={float(credit_usd):.4f} received={float(tx_orig_amt)} {tx_currency} ref={ref_val}",
                 ip_address
             ))
 
             conn.commit()
-            return True, f"Dépôt #{tx_id} confirmé (+${float(tx['amount']):.2f}).", False, False
+            return True, f"Dépôt #{tx_id} confirmé (+${float(credit_usd):.2f}).", False, False
         except Exception as e:
             conn.rollback()
             return False, str(e), False, False
@@ -319,33 +355,115 @@ class WalletService:
             conn.close()
 
     @classmethod
-    def request_withdrawal(cls, user_id: int, amount: float, payment_method: str, account_details: str) -> Tuple[bool, Optional[int], str]:
-        """Place les fonds en séquestre (hold_balance) et crée une demande de retrait en attente."""
-        if amount <= 0:
-            return False, None, "Montant invalide."
+    def request_withdrawal(
+        cls,
+        user_id: int,
+        amount: float,
+        currency: str,
+        payment_method: str,
+        account_details: str,
+        idempotency_key: Optional[str] = None,
+        ip_address: str = "127.0.0.1",
+        bypass_cooldown: bool = False,
+    ) -> Tuple[bool, Optional[int], str, bool]:
+        """Valide coordonnées, plafond journalier, cooldown, idempotence et place les fonds en séquestre."""
+        amt_dec = to_dec(amount)
+        if amt_dec < Decimal("0.50") or amt_dec > Decimal("1000.00"):
+            return False, None, "Montant de retrait hors limites ($0.50 - $1000.00).", False
+        ok_mc, err_mc = validate_method_currency(payment_method, currency)
+        if not ok_mc:
+            return False, None, err_mc, False
+        ok_coord, cleaned_coord = validate_withdrawal_coordinates(payment_method, account_details)
+        if not ok_coord:
+            return False, None, cleaned_coord, False
+
         conn = get_db_connection()
         try:
             cur = conn.cursor()
             cur.execute("BEGIN IMMEDIATE;")
-            cur.execute("SELECT balance, hold_balance FROM users WHERE id = ?", (user_id,))
-            u = cur.fetchone()
-            if not u or float(u["balance"]) < amount:
-                conn.rollback()
-                return False, None, "Solde insuffisant pour ce montant."
+            if idempotency_key:
+                existing = cur.execute(
+                    "SELECT id FROM transactions WHERE user_id = ? AND type = 'withdrawal' AND idempotency_key = ?",
+                    (user_id, idempotency_key)
+                ).fetchone()
+                if existing:
+                    conn.rollback()
+                    return True, existing["id"], "Demande de retrait existante (idempotent).", True
 
-            new_bal = round(float(u["balance"]) - amount, 6)
-            new_hold = round(float(u["hold_balance"] or 0.0) + amount, 6)
+            if not bypass_cooldown:
+                recent_wd = cur.execute("""
+                    SELECT created_at FROM transactions
+                    WHERE user_id = ? AND type = 'withdrawal' AND created_at > datetime('now', '-5 minutes')
+                    ORDER BY id DESC LIMIT 1
+                """, (user_id,)).fetchone()
+                if recent_wd:
+                    conn.rollback()
+                    return False, None, "Veuillez patienter 5 minutes entre deux demandes de retrait.", False
+
+            day_sum_row = cur.execute("""
+                SELECT COALESCE(SUM(ABS(amount)), 0) as s FROM transactions
+                WHERE user_id = ? AND type = 'withdrawal' AND status != 'rejected' AND status != 'failed'
+                  AND created_at > datetime('now', '-24 hours')
+            """, (user_id,)).fetchone()
+            day_sum = to_dec(day_sum_row["s"] if day_sum_row else 0)
+            if (day_sum + amt_dec) > cls.DAILY_WITHDRAWAL_LIMIT_USD:
+                conn.rollback()
+                return False, None, f"Plafond journalier de retrait dépassé (${float(cls.DAILY_WITHDRAWAL_LIMIT_USD):.2f}/24h).", False
+
+            u = cur.execute("SELECT balance, hold_balance FROM users WHERE id = ?", (user_id,)).fetchone()
+            if not u or to_dec(u["balance"]) < amt_dec:
+                conn.rollback()
+                return False, None, "Solde insuffisant pour ce montant.", False
+
+            new_bal = float((to_dec(u["balance"]) - amt_dec).quantize(QUANT_6, rounding=ROUND_HALF_UP))
+            new_hold = float((to_dec(u["hold_balance"] or 0) + amt_dec).quantize(QUANT_6, rounding=ROUND_HALF_UP))
+            masked = mask_account(cleaned_coord)
             cur.execute("UPDATE users SET balance = ?, hold_balance = ? WHERE id = ?", (new_bal, new_hold, user_id))
             cur.execute("""
-                INSERT INTO transactions (user_id, type, amount, balance_after, status, reference_id, description)
-                VALUES (?, 'withdrawal', ?, ?, 'pending', 'PENDING_PAYOUT', ?)
-            """, (user_id, -amount, new_bal, f"Demande de Retrait ({payment_method}) -> {account_details}"))
+                INSERT INTO transactions (
+                    user_id, type, amount, balance_after, status, reference_id, description,
+                    currency, amount_currency, fx_rate, fee_amount, payment_method, idempotency_key
+                )
+                VALUES (?, 'withdrawal', ?, ?, 'pending', 'PENDING_PAYOUT', ?, ?, ?, 1.0, 0.0, ?, ?)
+            """, (
+                user_id, float(-amt_dec), new_bal,
+                f"Retrait ({payment_method}) -> {masked}",
+                currency.upper(), float(amt_dec), payment_method, idempotency_key
+            ))
             tx_id = cur.lastrowid
+
+            cur.execute("""
+                INSERT INTO audit_logs (actor_id, action, target_type, target_id, details, ip_address)
+                VALUES (?, 'withdrawal_requested', 'withdrawal', ?, ?, ?)
+            """, (user_id, tx_id, f"amount={float(amt_dec):.4f} {currency.upper()} method={payment_method} dest={masked}", ip_address))
+
             conn.commit()
-            return True, tx_id, "Votre demande de retrait est en attente de validation."
+            return True, tx_id, "Votre demande de retrait est en séquestre (statut: pending).", False
         except Exception as e:
             conn.rollback()
-            return False, None, str(e)
+            return False, None, str(e), False
+        finally:
+            conn.close()
+
+    @classmethod
+    def mark_withdrawal_processing(cls, tx_id: int, actor_id: int, ip_address: str = "127.0.0.1") -> Tuple[bool, str]:
+        conn = get_db_connection()
+        try:
+            cur = conn.cursor()
+            cur.execute("BEGIN IMMEDIATE;")
+            cur.execute("UPDATE transactions SET status = 'processing' WHERE id = ? AND type = 'withdrawal' AND status = 'pending'", (tx_id,))
+            if cur.rowcount != 1:
+                conn.rollback()
+                return False, "Retrait introuvable ou non au statut 'pending'."
+            cur.execute("""
+                INSERT INTO audit_logs (actor_id, action, target_type, target_id, details, ip_address)
+                VALUES (?, 'withdrawal_processing', 'withdrawal', ?, 'sent_to_provider', ?)
+            """, (actor_id, tx_id, ip_address))
+            conn.commit()
+            return True, f"Retrait #{tx_id} passé en traitement ('processing')."
+        except Exception as e:
+            conn.rollback()
+            return False, str(e)
         finally:
             conn.close()
 
@@ -353,50 +471,63 @@ class WalletService:
     def resolve_withdrawal(
         cls,
         tx_id: int,
-        approve: bool,
+        action: str,  # 'paid', 'rejected', 'failed'
         reason: str = "",
         payout_reference: str = "",
+        provider_response: str = "",
         actor_id: Optional[int] = None,
         ip_address: str = "127.0.0.1",
     ) -> Tuple[bool, str]:
-        """Approuve (avec preuve de versement) ou rejette (avec remboursement atomique) une demande de retrait."""
-        if approve and len((payout_reference or "").strip()) < 6:
-            return False, "Référence de versement (payout_reference >= 6 car.) requise pour approuver un retrait."
+        """Résout un retrait (pending/processing -> paid | rejected | failed) avec référence unique et libération atomique du séquestre."""
+        if action == "paid" and (len((payout_reference or "").strip()) < 6 or len((provider_response or "").strip()) < 3):
+            return False, "payout_reference (>= 6 car.) et provider_response (>= 3 car.) requis pour marquer payé."
         conn = get_db_connection()
         try:
             cur = conn.cursor()
             cur.execute("BEGIN IMMEDIATE;")
-            cur.execute("SELECT * FROM transactions WHERE id = ? AND type = 'withdrawal'", (tx_id,))
-            tx = cur.fetchone()
-            if not tx or tx["status"] != "pending":
+            tx = cur.execute("SELECT * FROM transactions WHERE id = ? AND type = 'withdrawal'", (tx_id,)).fetchone()
+            if not tx or tx["status"] not in ("pending", "processing"):
                 conn.rollback()
-                return False, "Demande de retrait introuvable ou déjà traitée."
+                return False, "Demande de retrait introuvable ou déjà résolue."
 
-            amt = abs(float(tx["amount"]))
-            cur.execute("SELECT balance, hold_balance FROM users WHERE id = ?", (tx["user_id"],))
-            u = cur.fetchone()
+            amt = to_dec(abs(float(tx["amount"])))
+            u = cur.execute("SELECT balance, hold_balance FROM users WHERE id = ?", (tx["user_id"],)).fetchone()
             if not u:
                 conn.rollback()
                 return False, "Utilisateur introuvable."
 
-            new_hold = max(0.0, round(float(u["hold_balance"] or 0.0) - amt, 6))
-            if approve:
+            new_hold = float(max(Decimal("0"), (to_dec(u["hold_balance"] or 0) - amt).quantize(QUANT_6, rounding=ROUND_HALF_UP)))
+            if action == "paid":
+                dup_ref = cur.execute(
+                    "SELECT id FROM transactions WHERE reference_id = ? AND type = 'withdrawal' AND id != ?",
+                    (payout_reference.strip(), tx_id)
+                ).fetchone()
+                if dup_ref:
+                    conn.rollback()
+                    return False, "Cette référence externe (payout_reference) a déjà été utilisée."
                 cur.execute("UPDATE users SET hold_balance = ? WHERE id = ?", (new_hold, tx["user_id"]))
-                cur.execute("UPDATE transactions SET status = 'completed', reference_id = ? WHERE id = ? AND status = 'pending'", (payout_reference.strip(), tx_id))
+                cur.execute(
+                    "UPDATE transactions SET status = 'paid', reference_id = ?, reconciliation_notes = ? WHERE id = ? AND status IN ('pending', 'processing')",
+                    (payout_reference.strip(), provider_response.strip(), tx_id)
+                )
                 if cur.rowcount != 1:
                     conn.rollback()
-                    return False, "Conflit de concurrence : retrait déjà résolu."
-                msg = f"Retrait #{tx_id} approuvé et payé ({payout_reference.strip()})."
-                audit_action = "admin_withdrawal_approved"
+                    return False, "Conflit de concurrence."
+                msg = f"Retrait #{tx_id} confirmé payé ({payout_reference.strip()})."
+                audit_action = "admin_withdrawal_paid"
             else:
-                new_bal = round(float(u["balance"]) + amt, 6)
+                final_status = "failed" if action == "failed" else "rejected"
+                new_bal = float((to_dec(u["balance"]) + amt).quantize(QUANT_6, rounding=ROUND_HALF_UP))
                 cur.execute("UPDATE users SET balance = ?, hold_balance = ? WHERE id = ?", (new_bal, new_hold, tx["user_id"]))
-                cur.execute("UPDATE transactions SET status = 'rejected', balance_after = ?, reference_id = ? WHERE id = ? AND status = 'pending'", (new_bal, reason or "REJECTED", tx_id))
+                cur.execute(
+                    "UPDATE transactions SET status = ?, balance_after = ?, reference_id = ?, reconciliation_notes = ? WHERE id = ? AND status IN ('pending', 'processing')",
+                    (final_status, new_bal, reason or final_status.upper(), provider_response or reason, tx_id)
+                )
                 if cur.rowcount != 1:
                     conn.rollback()
-                    return False, "Conflit de concurrence : retrait déjà résolu."
-                msg = f"Retrait #{tx_id} rejeté et remboursé."
-                audit_action = "admin_withdrawal_rejected"
+                    return False, "Conflit de concurrence."
+                msg = f"Retrait #{tx_id} {final_status} et séquestre remboursé."
+                audit_action = f"admin_withdrawal_{final_status}"
 
             cur.execute("""
                 INSERT INTO audit_logs (actor_id, action, target_type, target_id, details, ip_address)
