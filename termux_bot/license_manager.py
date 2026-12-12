@@ -47,7 +47,29 @@ REVOKED_KEYS_FILE = os.path.join(DATA_DIR, ".revoked_keys.json")
 # Clé secrète maître d'administration (utilisée pour signer les clés matérielles 1 user = 1 device)
 MASTER_SECRET_SIGNING_KEY = b"PR_SOCIAL_ADMIN_MASTER_SECRET_KEY_2026_BAGIO67"
 
-DEFAULT_SERVER_URL = "http://127.0.0.1:8000"
+try:
+    from license_key_format import parse_hardware_license_key
+except ImportError:
+    from termux_bot.license_key_format import parse_hardware_license_key
+
+DEFAULT_SERVER_URL = "https://prsocial-admin-portal.netlify.app"
+LICENSE_OFFLINE_GRACE_SECONDS = 72 * 60 * 60
+
+
+def _is_mobile_or_termux() -> bool:
+    if os.environ.get("PR_ANDROID") == "1" or "TERMUX_VERSION" in os.environ:
+        return True
+    prefix = os.environ.get("PREFIX", "")
+    return os.path.exists("/data/data/com.termux") or "com.termux" in prefix
+
+
+def _is_local_server_url(url: str) -> bool:
+    return (url or "").strip().lower().startswith(("http://127.0.0.1", "http://localhost", "http://[::1]"))
+
+try:
+    from termux_bot.license_registry import verify_device_entitlement as _verify_device_entitlement
+except ImportError:
+    from license_registry import verify_device_entitlement as _verify_device_entitlement
 
 def _strip_ansi(text: str) -> str:
     return re.sub(r'\x1b\[[0-9;]*m', '', text)
@@ -178,6 +200,115 @@ class UniversalLicenseManager:
                 except Exception:
                     pass
         return ""
+
+    def _license_receipt_path(self) -> str:
+        return os.environ.get("PR_LICENSE_RECEIPT_PATH") or os.path.join(DATA_DIR, ".license_verified.json")
+
+    def _read_device_entitlement_receipt(self):
+        try:
+            with open(self._license_receipt_path(), "r", encoding="utf-8") as stream:
+                receipt = json.load(stream)
+            if receipt.get("kind") != "device_entitlement" or receipt.get("device_id") != self.device_id:
+                return None
+            expected_hash = hashlib.sha256(
+                MASTER_SECRET_SIGNING_KEY + b"::HWID::" + self.device_id.strip().upper().encode("utf-8")
+            ).hexdigest()
+            if not hmac.compare_digest(str(receipt.get("device_hash", "")), expected_hash):
+                return None
+            now = time.time()
+            verified_at = float(receipt.get("verified_at", 0))
+            if verified_at > now + 300 or now - verified_at > LICENSE_OFFLINE_GRACE_SECONDS:
+                return None
+            registry_ts = receipt.get("registry_ts_epoch")
+            if receipt.get("offline_grace"):
+                registry_ts = float(registry_ts or 0)
+                if registry_ts <= 0 or registry_ts > now + 300 or now - registry_ts > LICENSE_OFFLINE_GRACE_SECONDS:
+                    return None
+            expiry = float(receipt["expires_epoch"]) if receipt.get("expires_epoch") is not None else None
+            if expiry is not None and expiry <= now:
+                return None
+            info = {
+                "status": "ACTIVE",
+                "device_id": self.device_id,
+                "auto_approved": True,
+                "entitlement": "device",
+                "expires_at": receipt.get("expires_at"),
+                "expires_epoch": expiry,
+                "offline_grace": bool(receipt.get("offline_grace")),
+                "cached_validation": True,
+            }
+            if expiry is not None:
+                info["days_left"] = max(0, int((expiry - now) // 86400))
+            return info
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            return None
+
+    def _save_device_entitlement_receipt(self, info: Dict[str, Any]) -> None:
+        path = self._license_receipt_path()
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+            receipt = {
+                "kind": "device_entitlement",
+                "device_id": str(self.device_id),
+                "device_hash": hashlib.sha256(
+                    MASTER_SECRET_SIGNING_KEY + b"::HWID::" + self.device_id.strip().upper().encode("utf-8")
+                ).hexdigest(),
+                "verified_at": time.time(),
+                "offline_grace": bool(info.get("offline_grace", False)),
+                "registry_ts_epoch": info.get("registry_ts_epoch"),
+                "expires_at": info.get("expires_at"),
+                "expires_epoch": info.get("expires_epoch"),
+            }
+            temp = path + ".tmp"
+            with open(temp, "w", encoding="utf-8") as stream:
+                json.dump(receipt, stream)
+            try:
+                os.chmod(temp, 0o600)
+            except OSError:
+                pass
+            os.replace(temp, path)
+        except OSError:
+            pass
+
+    def _clear_device_entitlement_receipt(self) -> None:
+        try:
+            path = self._license_receipt_path()
+            with open(path, "r", encoding="utf-8") as stream:
+                receipt = json.load(stream)
+            if receipt.get("kind") == "device_entitlement":
+                os.remove(path)
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            pass
+
+    def verify_device_entitlement_with_cache(self, cache_seconds: float = 120.0) -> Tuple[bool, str, Dict[str, Any]]:
+        receipt = self._read_device_entitlement_receipt()
+        if receipt:
+            try:
+                with open(self._license_receipt_path(), "r", encoding="utf-8") as stream:
+                    verified_at = float(json.load(stream).get("verified_at", 0))
+            except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                verified_at = 0.0
+            if cache_seconds > 0 and time.time() - verified_at <= min(float(cache_seconds), LICENSE_OFFLINE_GRACE_SECONDS):
+                return True, "Licence appareil validée récemment.", receipt
+        valid, message, info = _verify_device_entitlement(
+            self.device_id,
+            cache_dir=DATA_DIR,
+            local_paths=[
+                os.path.join(os.path.dirname(os.path.abspath(__file__)), ".lic_registry.json"),
+                os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".lic_registry.json"),
+            ],
+            timeout=1.5 if os.environ.get("PR_ANDROID") == "1" else 2.5,
+        )
+        info = info if isinstance(info, dict) else {}
+        status = str(info.get("status") or ("ACTIVE" if valid else "INVALID"))
+        if valid:
+            self._save_device_entitlement_receipt(info)
+            return True, message, info
+        if status in {"SERVER_UNREACHABLE", "REGISTRY_INVALID"} and receipt:
+            return True, "Validation hors ligne temporaire; l’autorisation est encore dans sa période de validité.", receipt
+        if status in {"DEVICE_NOT_REGISTERED", "EXPIRED"}:
+            self._clear_device_entitlement_receipt()
+        return False, message, info
 
     def save_license_key(self, key: str):
         key = key.strip().upper()
@@ -360,71 +491,59 @@ class UniversalLicenseManager:
             return False, "Licence introuvable dans la base de données locale.", {"status": "NOT_FOUND"}
 
         # Vérification préalable de la structure si clé signée PR-KEY-...
-        is_hardware_key = key.startswith("PR-KEY-")
+        is_hardware_key_v2 = key.startswith("PR-KEY2-")
+        is_hardware_key = is_hardware_key_v2 or key.startswith("PR-KEY-")
         exp_date_obj = None
         if is_hardware_key:
-            parts = key.split("-")
-            if len(parts) >= 5:
-                k_dev = parts[2]
-                k_exp = parts[3]
-                k_sig = parts[4]
-
-                # 1. Vérification stricte du Device ID
-                if k_dev != self.dev_short:
-                    return False, f"Cette licence est verrouillée sur un autre appareil ({k_dev} != {self.dev_short}). Règle : 1 Utilisateur = 1 Appareil = 1 Clé.", {
-                        "status": "DEVICE_MISMATCH",
-                        "expected_device": self.dev_short,
-                        "key_device": k_dev
-                    }
-
-                # 2. Vérification de la signature HMAC de l'Admin
-                payload = f"{k_dev}:{k_exp}".encode("utf-8")
-                expected_sig = hmac.new(MASTER_SECRET_SIGNING_KEY, payload, hashlib.sha256).hexdigest()[:8].upper()
-                if not hmac.compare_digest(k_sig, expected_sig):
-                    return False, "Clé de licence invalide ou signature falsifiée.", {"status": "INVALID_SIGNATURE"}
-
-                try:
-                    exp_date_obj = datetime.strptime(k_exp, "%Y%m%d").replace(hour=23, minute=59, second=59)
-                    if datetime.now() > exp_date_obj:
-                        return False, f"Cette licence a expiré le {exp_date_obj.strftime('%d/%m/%Y')}.", {
-                            "status": "EXPIRED",
-                            "expires_at": exp_date_obj.strftime("%Y-%m-%d %H:%M:%S")
-                        }
-                except Exception:
-                    return False, "Format de date d'expiration invalide dans la clé.", {}
-            else:
-                return False, "Format de clé matérielle invalide.", {}
+            try:
+                hardware_data = parse_hardware_license_key(key, MASTER_SECRET_SIGNING_KEY)
+            except ValueError as exc:
+                return False, str(exc), {"status": "INVALID_SIGNATURE"}
+            k_dev = hardware_data["device_code"]
+            exp_date_obj = hardware_data["expires_at"]
+            if k_dev != self.dev_short:
+                return False, f"Cette licence est verrouillée sur un autre appareil ({k_dev} != {self.dev_short}). Règle : 1 Utilisateur = 1 Appareil = 1 Clé.", {
+                    "status": "DEVICE_MISMATCH",
+                    "expected_device": self.dev_short,
+                    "key_device": k_dev
+                }
+            if datetime.now() > exp_date_obj:
+                return False, f"Cette licence a expiré le {exp_date_obj.strftime('%d/%m/%Y')}.", {
+                    "status": "EXPIRED",
+                    "expires_at": exp_date_obj.strftime("%Y-%m-%d %H:%M:%S")
+                }
 
         # 2. CONTRÔLE SERVEUR EN TEMPS RÉEL (AUTORITÉ SUPRÊME DE L'ADMIN)
         import requests
         server_checked = False
-        try:
-            r = requests.post(
-                f"{self.server_url}/api/v1/license/verify",
-                json={"license_key": key, "device_id": self.device_id},
-                timeout=3.5
-            )
-            if r.status_code == 200:
-                server_checked = True
-                data = r.json()
-                is_valid = bool(data.get("is_valid", False))
-                msg = data.get("message", "")
-                info = data.get("info", {})
+        if not (_is_mobile_or_termux() and _is_local_server_url(self.server_url)):
+            try:
+                r = requests.post(
+                    f"{self.server_url}/api/v1/license/verify",
+                    json={"license_key": key, "device_id": self.device_id},
+                    timeout=1.2
+                )
+                if r.status_code == 200:
+                    server_checked = True
+                    data = r.json()
+                    is_valid = bool(data.get("is_valid", False))
+                    msg = data.get("message", "")
+                    info = data.get("info", {})
 
-                if not is_valid:
-                    # L'ADMIN A RÉVOQUÉ OU SUPPRIMÉ LA LICENCE
-                    status = info.get("status", "REVOKED")
-                    if status in ["REVOKED", "NOT_FOUND", "EXPIRED"]:
-                        self.clear_saved_key()
-                        self.blacklist_key(key)
-                    return False, f"⛔ {msg}", info
+                    if not is_valid:
+                        # L'ADMIN A RÉVOQUÉ OU SUPPRIMÉ LA LICENCE
+                        status = info.get("status", "REVOKED")
+                        if status in ["REVOKED", "NOT_FOUND", "EXPIRED"]:
+                            self.clear_saved_key()
+                            self.blacklist_key(key)
+                        return False, f"⛔ {msg}", info
 
-                # Licence confirmée active par le serveur
-                self.unblacklist_key(key)
-                return True, msg or "Licence vérifiée et active auprès du serveur.", info
-        except Exception:
-            # Le serveur central est momentanément inaccessible
-            server_checked = False
+                    # Licence confirmée active par le serveur
+                    self.unblacklist_key(key)
+                    return True, msg or "Licence vérifiée et active auprès du serveur.", info
+            except Exception:
+                # Le serveur central est momentanément inaccessible
+                server_checked = False
 
         # 3. CONTRÔLE DU REGISTRE OFFICIEL DE L'ADMINISTRATEUR (EN LIGNE & LOCAL)
         # Permet le contrôle à distance même si le bot tourne sur Termux/smartphone sans serveur local
@@ -436,7 +555,11 @@ class UniversalLicenseManager:
         try:
             import time
             cache_buster = int(time.time())
-            r_reg = requests.get(f"{ONLINE_REGISTRY_URL}?t={cache_buster}", timeout=5.0)
+            r_reg = requests.get(
+                f"{ONLINE_REGISTRY_URL}?t={cache_buster}",
+                timeout=2.5,
+                headers={"Cache-Control": "no-cache", "Pragma": "no-cache"},
+            )
             if r_reg.status_code == 200:
                 reg_data = r_reg.json()
                 registry_checked = True
@@ -461,6 +584,16 @@ class UniversalLicenseManager:
                             break
                     except Exception:
                         pass
+
+        if registry_checked and isinstance(reg_data, dict) and reg_data.get("vault"):
+            # Reject encrypted registries with an invalid signature.
+            vault_for_sig = str(reg_data.get("vault", ""))
+            expected_registry_sig = hashlib.sha256(
+                MASTER_SECRET_SIGNING_KEY + vault_for_sig.encode("ascii")
+            ).hexdigest()[:16]
+            if not hmac.compare_digest(str(reg_data.get("sig", "")), expected_registry_sig):
+                registry_checked = False
+                reg_data = None
 
         if registry_checked and isinstance(reg_data, dict):
             # Déchiffrement du coffre-fort protégé (Zéro fuite de clé sur GitHub)
@@ -494,6 +627,9 @@ class UniversalLicenseManager:
             # ont déjà été rigoureusement vérifiés par l'autorité de signature locale.
             # Si elle n'est pas révoquée, elle est 100% authentique et certifiée valide,
             # même en cas de délai de propagation ou de cache CDN (Fastly/GitHub raw) sur le registre en ligne.
+            if is_hardware_key_v2 and key_hash not in active_list and key not in active_list:
+                return False, "Cette clé v2 n'est pas activée dans le registre officiel.", {"status": "NOT_FOUND"}
+
             if is_hardware_key and exp_date_obj:
                 self.unblacklist_key(key)
                 days_left = max(0, (exp_date_obj - datetime.now()).days)
@@ -552,7 +688,7 @@ class UniversalLicenseManager:
         """
         key = key.strip().upper()
         # Mode 1 : Clé Cryptographique Standalone
-        if key.startswith("PR-KEY-"):
+        if key.startswith(("PR-KEY-", "PR-KEY2-")):
             ok, msg, info = self.verify_key(key)
             if ok:
                 self.unblacklist_key(key)
@@ -560,30 +696,39 @@ class UniversalLicenseManager:
             return ok, msg, info
 
         # Mode 2 : Clé Serveur
-        import requests
-        try:
-            r = requests.post(
-                f"{self.server_url}/api/v1/license/activate",
-                json={
-                    "license_key": key,
-                    "device_id": self.device_id,
-                    "device_info": f"{sys.platform} - {socket.gethostname()}",
-                    "contact": contact
-                },
-                timeout=6
-            )
-            if r.status_code == 200:
-                data = r.json()
-                if data.get("ok"):
-                    self.unblacklist_key(key)
-                    self.save_license_key(key)
-                    return True, data.get("message", "Clé activée avec succès !"), data.get("info", {})
-                else:
-                    return False, data.get("message", "Échec d'activation"), {}
-        except Exception as e:
-            return False, f"Impossible de joindre le serveur d'activation : {e}", {}
+        server_is_local = _is_local_server_url(self.server_url)
+        if not (_is_mobile_or_termux() and server_is_local):
+            import requests
+            try:
+                r = requests.post(
+                    f"{self.server_url}/api/v1/license/activate",
+                    json={
+                        "license_key": key,
+                        "device_id": self.device_id,
+                        "device_info": f"{sys.platform} - {socket.gethostname()}",
+                        "contact": contact
+                    },
+                    timeout=2
+                )
+                if r.status_code == 200:
+                    data = r.json()
+                    if data.get("ok"):
+                        self.unblacklist_key(key)
+                        self.save_license_key(key)
+                        return True, data.get("message", "Clé activée avec succès !"), data.get("info", {})
+                    else:
+                        return False, data.get("message", "Échec d'activation"), {}
+            except Exception:
+                pass
 
-        return False, "Clé de licence invalide.", {}
+        ok_reg, msg_reg, info_reg = self.verify_key(key)
+        if ok_reg:
+            self.unblacklist_key(key)
+            self.save_license_key(key)
+            return True, msg_reg, info_reg
+        if server_is_local and _is_mobile_or_termux():
+            return False, "Clé introuvable dans le registre officiel : utilisez une clé PR-KEY2 liée à votre HWID.", info_reg
+        return False, msg_reg or "Impossible de joindre le serveur d'activation.", info_reg
 
     def enforce_license_login(self) -> bool:
         """
@@ -591,6 +736,14 @@ class UniversalLicenseManager:
         Vérifie la licence avant tout accès au bot.
         Si la licence est manquante ou invalide, affiche l'écran de Login / Activation.
         """
+        device_ok, device_message, device_info = self.verify_device_entitlement_with_cache()
+        if device_ok:
+            expires = device_info.get("expires_at") or "Illimité"
+            days = device_info.get("days_left")
+            suffix = f"({days} jours restants)" if days is not None else ""
+            print(f"  {GREEN}{BOLD}✓ LICENCE HWID VALIDÉE{RESET} : {WHITE}{self.device_id}{RESET} · Expire : {YELLOW}{expires} {suffix}{RESET}")
+            return True
+
         saved_key = self.get_saved_key()
         if saved_key:
             ok, msg, info = self.verify_key(saved_key)

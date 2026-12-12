@@ -4,6 +4,7 @@ import json
 import uuid
 import socket
 import hashlib
+import hmac
 import requests
 from datetime import datetime
 from typing import Optional, Dict, Any, Tuple
@@ -15,37 +16,31 @@ DEVICE_ID_FILE = os.path.join(DATA_DIR, ".device_id")
 LICENSE_FILE = os.path.join(DATA_DIR, "license.json")
 
 # URL par défaut du serveur de licence (peut être modifiée dans config.json)
-DEFAULT_SERVER_URL = "http://127.0.0.1:8000"
+DEFAULT_SERVER_URL = "https://prsocial-admin-portal.netlify.app"
 MASTER_SECRET_SIGNING_KEY = b"PR_SOCIAL_ADMIN_MASTER_SECRET_KEY_2026_BAGIO67"
+try:
+    from license_key_format import parse_hardware_license_key
+except ImportError:
+    from termux_bot.license_key_format import parse_hardware_license_key
+
+def _is_mobile_or_termux() -> bool:
+    if os.environ.get("PR_ANDROID") == "1" or "TERMUX_VERSION" in os.environ:
+        return True
+    prefix = os.environ.get("PREFIX", "")
+    return os.path.exists("/data/data/com.termux") or "com.termux" in prefix
+
+
+def _is_local_server_url(url: str) -> bool:
+    return (url or "").strip().lower().startswith(("http://127.0.0.1", "http://localhost", "http://[::1]"))
+
 
 def get_device_id() -> str:
-    """Génère et persiste un identifiant matériel unique pour le smartphone Android/Termux."""
-    os.makedirs(DATA_DIR, exist_ok=True)
-    if os.path.exists(DEVICE_ID_FILE):
-        try:
-            with open(DEVICE_ID_FILE, "r", encoding="utf-8") as f:
-                did = f.read().strip()
-                if did:
-                    return did
-        except Exception:
-            pass
-
-    # Création d'un identifiant unique basé sur la machine et un UUID
+    """Share the canonical HWID used by login, license UI, and task workers."""
     try:
-        raw_seed = f"{socket.gethostname()}_{os.uname().machine}_{uuid.getnode()}_{os.getpid()}"
-    except Exception:
-        raw_seed = f"termux_device_{uuid.uuid4().hex}"
-
-    h = hashlib.sha256(raw_seed.encode("utf-8")).hexdigest()[:16]
-    device_id = f"termux_{h}"
-
-    try:
-        with open(DEVICE_ID_FILE, "w", encoding="utf-8") as f:
-            f.write(device_id)
-    except Exception:
-        pass
-
-    return device_id
+        from termux_bot.license_manager import get_universal_device_id
+    except ImportError:
+        from license_manager import get_universal_device_id
+    return get_universal_device_id()
 
 class TermuxLicenseClient:
     def __init__(self, server_url: Optional[str] = None):
@@ -103,9 +98,27 @@ class TermuxLicenseClient:
         Retourne (is_valid, message, info)
         Si révoquée ou supprimée par l'admin, efface immédiatement la clé en local.
         """
-        key = key_override or self.cached_key
+        key = (key_override or self.cached_key or "").strip().upper()
+        # The admin registry can approve an enrolled HWID directly, so an
+        # already-issued device does not need to re-enter its replacement key.
+        entitlement_message = ""
+        entitlement_info: Dict[str, Any] = {}
+        if not key_override:
+            try:
+                try:
+                    from termux_bot.license_manager import UniversalLicenseManager
+                except ImportError:
+                    from license_manager import UniversalLicenseManager
+                entitlement = UniversalLicenseManager().verify_device_entitlement_with_cache()
+                if entitlement[0]:
+                    return entitlement
+                entitlement_message = entitlement[1]
+                entitlement_info = entitlement[2]
+            except Exception:
+                entitlement_message = ""
+                entitlement_info = {}
         if not key:
-            return False, "Aucune clé de licence configurée sur cet appareil.", {}
+            return False, entitlement_message or "Aucune clé de licence configurée sur cet appareil.", entitlement_info
 
         url = f"{self.server_url}/api/v1/license/verify"
         payload = {
@@ -113,29 +126,62 @@ class TermuxLicenseClient:
             "device_id": self.device_id
         }
 
-        try:
-            resp = requests.post(url, json=payload, timeout=8)
-            data = resp.json()
-            is_valid = bool(data.get("is_valid", False))
-            msg = data.get("message", "Réponse serveur")
-            info = data.get("info", {})
-            if not is_valid:
-                status = info.get("status", "REVOKED")
-                if status in ["REVOKED", "NOT_FOUND", "EXPIRED"]:
-                    self.clear_saved_key()
-            return is_valid, msg, info
-        except Exception:
+        if not (_is_mobile_or_termux() and _is_local_server_url(self.server_url)):
+            try:
+                resp = requests.post(url, json=payload, timeout=1.2)
+                data = resp.json()
+                is_valid = bool(data.get("is_valid", False))
+                msg = data.get("message", "Réponse serveur")
+                info = data.get("info", {})
+                if not is_valid:
+                    status = info.get("status", "REVOKED")
+                    if status in ["REVOKED", "NOT_FOUND", "EXPIRED"]:
+                        self.clear_saved_key()
+                return is_valid, msg, info
+            except Exception:
+                pass
+
+        if True:
             # Serveur local inaccessible -> Fallback Registre GitHub Chiffré
             ONLINE_REGISTRY_URL = "https://raw.githubusercontent.com/Baggio67/media.sc/main/.lic_registry.json"
+            reg_data = None
             try:
                 import time
                 import base64
                 cache_buster = int(time.time())
-                r_reg = requests.get(f"{ONLINE_REGISTRY_URL}?t={cache_buster}", timeout=5.0)
+                r_reg = requests.get(
+                    f"{ONLINE_REGISTRY_URL}?t={cache_buster}",
+                    timeout=2.5,
+                    headers={"Cache-Control": "no-cache", "Pragma": "no-cache"},
+                )
                 if r_reg.status_code == 200:
                     reg_data = r_reg.json()
+            except Exception:
+                reg_data = None
+            if reg_data is None:
+                for cand in (
+                    os.path.join(DATA_DIR, ".lic_registry.json"),
+                    os.path.join(current_dir, ".lic_registry.json"),
+                    os.path.join(os.path.dirname(current_dir), ".lic_registry.json"),
+                    os.path.join(os.getcwd(), ".lic_registry.json"),
+                ):
+                    if os.path.exists(cand):
+                        try:
+                            with open(cand, "r", encoding="utf-8") as rf:
+                                reg_data = json.load(rf)
+                                break
+                        except Exception:
+                            pass
+            try:
+                import base64
+                if isinstance(reg_data, dict):
                     vault_str = reg_data.get("vault", "")
                     if vault_str:
+                        expected_sig = hashlib.sha256(
+                            MASTER_SECRET_SIGNING_KEY + vault_str.encode("ascii")
+                        ).hexdigest()[:16]
+                        if not hmac.compare_digest(str(reg_data.get("sig", "")), expected_sig):
+                            raise ValueError("Signature du registre invalide")
                         enc_bytes = base64.b64decode(vault_str.encode("ascii"))
                         keystream = hashlib.sha256(MASTER_SECRET_SIGNING_KEY + b"_REG_CIPHER_2026").digest()
                         dec = bytearray(len(enc_bytes))
@@ -154,31 +200,27 @@ class TermuxLicenseClient:
                         self.clear_saved_key()
                         return False, "⛔ Cette licence a été révoquée par l'administrateur.", {"status": "REVOKED"}
 
-                    # Clé matérielle signée HMAC : validée par la signature maîtresse
-                    if key.startswith("PR-KEY-"):
-                        parts = key.split("-")
-                        if len(parts) >= 5:
-                            k_dev, k_exp, k_sig = parts[2], parts[3], parts[4]
+                    # Clés matérielles signées v1/v2.
+                    if key.startswith(("PR-KEY-", "PR-KEY2-")):
+                        try:
+                            hardware = parse_hardware_license_key(key, MASTER_SECRET_SIGNING_KEY)
                             dev_short = self.device_id.split("-")[1] if "-" in self.device_id else self.device_id[:4]
-                            if k_dev != dev_short:
-                                return False, f"Cette licence est verrouillée sur un autre appareil ({k_dev} != {dev_short}). Règle : 1 Utilisateur = 1 Appareil = 1 Clé.", {"status": "DEVICE_MISMATCH"}
-                            payload = f"{k_dev}:{k_exp}".encode("utf-8")
-                            import hmac
-                            expected_sig = hmac.new(MASTER_SECRET_SIGNING_KEY, payload, hashlib.sha256).hexdigest()[:8].upper()
-                            if hmac.compare_digest(k_sig, expected_sig):
-                                try:
-                                    exp_dt = datetime.strptime(k_exp, "%Y%m%d").replace(hour=23, minute=59, second=59)
-                                    if datetime.now() <= exp_dt:
-                                        days_left = max(0, (exp_dt - datetime.now()).days)
-                                        return True, "Licence active certifiée par l'administrateur.", {
-                                            "status": "ACTIVE",
-                                            "license_key": key,
-                                            "device_id": self.device_id,
-                                            "expires_at": exp_dt.strftime("%d/%m/%Y"),
-                                            "days_left": days_left
-                                        }
-                                except Exception:
-                                    pass
+                            if hardware["device_code"] != dev_short:
+                                return False, f"Cette licence est verrouillée sur un autre appareil ({hardware['device_code']} != {dev_short}).", {"status": "DEVICE_MISMATCH"}
+                            if hardware["version"] == 2 and key_hash not in active_list and key not in active_list:
+                                self.clear_saved_key()
+                                return False, "Cette clé v2 n'est pas active dans le registre officiel.", {"status": "NOT_FOUND"}
+                            exp_dt = hardware["expires_at"]
+                            if datetime.now() <= exp_dt:
+                                return True, "Licence active certifiée par l'administrateur.", {
+                                    "status": "ACTIVE",
+                                    "license_key": key,
+                                    "device_id": self.device_id,
+                                    "expires_at": exp_dt.strftime("%d/%m/%Y"),
+                                    "days_left": max(0, (exp_dt - datetime.now()).days)
+                                }
+                        except ValueError:
+                            pass
 
                     # Pour clés standard (PR-XXXX-XXXX-XXXX), présence obligatoire dans le registre
                     if key_hash not in active_list and key not in active_list:
@@ -189,30 +231,23 @@ class TermuxLicenseClient:
                 pass
 
             # Mode secours connexion mobile instable : si clé matérielle signée et non expirée, maintenir l'accès
-            if key.startswith("PR-KEY-"):
-                parts = key.split("-")
-                if len(parts) >= 5:
-                    k_dev, k_exp, k_sig = parts[2], parts[3], parts[4]
+            if key.startswith(("PR-KEY-", "PR-KEY2-")):
+                try:
+                    hardware = parse_hardware_license_key(key, MASTER_SECRET_SIGNING_KEY)
                     dev_short = self.device_id.split("-")[1] if "-" in self.device_id else self.device_id[:4]
-                    if k_dev != dev_short:
-                        return False, f"Cette licence est verrouillée sur un autre appareil ({k_dev} != {dev_short}). Règle : 1 Utilisateur = 1 Appareil = 1 Clé.", {"status": "DEVICE_MISMATCH"}
-                    payload = f"{k_dev}:{k_exp}".encode("utf-8")
-                    import hmac
-                    expected_sig = hmac.new(MASTER_SECRET_SIGNING_KEY, payload, hashlib.sha256).hexdigest()[:8].upper()
-                    if hmac.compare_digest(k_sig, expected_sig):
-                        try:
-                            exp_dt = datetime.strptime(k_exp, "%Y%m%d").replace(hour=23, minute=59, second=59)
-                            if datetime.now() <= exp_dt:
-                                days_left = max(0, (exp_dt - datetime.now()).days)
-                                return True, "Licence active certifiée (validation locale résiliente).", {
-                                    "status": "ACTIVE",
-                                    "license_key": key,
-                                    "device_id": self.device_id,
-                                    "expires_at": exp_dt.strftime("%d/%m/%Y"),
-                                    "days_left": days_left
-                                }
-                        except Exception:
-                            pass
+                    if hardware["device_code"] != dev_short:
+                        return False, f"Cette licence est verrouillée sur un autre appareil ({hardware['device_code']} != {dev_short}).", {"status": "DEVICE_MISMATCH"}
+                    exp_dt = hardware["expires_at"]
+                    if datetime.now() <= exp_dt:
+                        return True, "Licence active certifiée (validation locale résiliente).", {
+                            "status": "ACTIVE",
+                            "license_key": key,
+                            "device_id": self.device_id,
+                            "expires_at": exp_dt.strftime("%d/%m/%Y"),
+                            "days_left": max(0, (exp_dt - datetime.now()).days)
+                        }
+                except ValueError:
+                    pass
             return False, "Impossible de contacter le serveur ou le registre officiel de licence. Connexion requise.", {}
 
     def activate_license(self, key: str, contact: str = "") -> Tuple[bool, str, Dict[str, Any]]:
@@ -220,7 +255,7 @@ class TermuxLicenseClient:
         key = key.strip().upper()
 
         # Mode direct pour clé matérielle signée (PR-KEY-...)
-        if key.startswith("PR-KEY-"):
+        if key.startswith(("PR-KEY-", "PR-KEY2-")):
             ok, msg, info = self.check_license(key)
             if ok:
                 self.save_license_key(key)
@@ -242,17 +277,26 @@ class TermuxLicenseClient:
             "contact": contact
         }
 
-        try:
-            resp = requests.post(url, json=payload, timeout=10)
-            data = resp.json()
-            ok = bool(data.get("ok", False))
-            msg = data.get("message", "")
-            info = data.get("info", {})
-            if ok:
-                self.save_license_key(key)
-            return ok, msg, info
-        except Exception as e:
-            return False, f"Erreur de connexion au serveur : {str(e)}", {}
+        if not (_is_mobile_or_termux() and _is_local_server_url(self.server_url)):
+            try:
+                resp = requests.post(url, json=payload, timeout=2)
+                data = resp.json()
+                ok = bool(data.get("ok", False))
+                msg = data.get("message", "")
+                info = data.get("info", {})
+                if ok:
+                    self.save_license_key(key)
+                return ok, msg, info
+            except Exception:
+                pass
+
+        ok_reg, msg_reg, info_reg = self.check_license(key)
+        if ok_reg:
+            self.save_license_key(key)
+            return True, msg_reg, info_reg
+        if _is_mobile_or_termux() and _is_local_server_url(self.server_url):
+            return False, "Clé introuvable dans le registre officiel : utilisez une clé PR-KEY2 liée à votre HWID.", info_reg
+        return False, msg_reg or "Impossible de contacter le serveur d'activation.", info_reg
 
     def get_payment_instructions(self) -> Dict[str, Any]:
         """Récupère les coordonnées officielles MVola et USDT (avec fallback hors-ligne)."""
