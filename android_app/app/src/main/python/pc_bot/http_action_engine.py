@@ -748,13 +748,7 @@ class UniversalSilentEngine:
         self.COOLDOWN_FAILED_SECONDS = 900  # 15 minutes d'exclusion anti-répétition
 
         # Contrôle permanent de licence en temps réel (Heartbeat Admin)
-        try:
-            from pc_bot.license_manager import UniversalLicenseManager
-        except ImportError:
-            try:
-                from license_manager import UniversalLicenseManager
-            except ImportError:
-                from termux_bot.license_manager import UniversalLicenseManager
+        from pc_bot.license_manager import UniversalLicenseManager
         self.lic_mgr = UniversalLicenseManager(config_paths)
         self._last_license_check_time = 0.0
         self._tasks_since_license_check = 0
@@ -2386,13 +2380,7 @@ def main():
             user_agent = "Mozilla/5.0 (Linux; Android 14; SM-S928B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.6668.100 Mobile Safari/537.36"
 
     # Contrôle d'accès strict par Licence : 1 Utilisateur = 1 Appareil = 1 Clé
-    try:
-        from pc_bot.license_manager import UniversalLicenseManager
-    except ImportError:
-        try:
-            from license_manager import UniversalLicenseManager
-        except ImportError:
-            from termux_bot.license_manager import UniversalLicenseManager
+    from pc_bot.license_manager import UniversalLicenseManager
 
     lic_mgr = UniversalLicenseManager(candidates)
     if not lic_mgr.enforce_license_login():
@@ -3008,4 +2996,6 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
 
