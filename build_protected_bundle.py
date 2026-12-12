@@ -63,6 +63,7 @@ class ASTCleaner(ast.NodeTransformer):
         return node
 
 def clean_source_code(source: str) -> str:
+    source = source.lstrip("\ufeff")
     try:
         tree = ast.parse(source)
         cleaner = ASTCleaner()
