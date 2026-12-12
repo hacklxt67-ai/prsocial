@@ -123,6 +123,9 @@ def load_saved_session() -> Dict[str, Any]:
                 pass
     return {"token": "", "cf_clearance": ""}
 
+
+load_config = load_saved_session
+
 def save_session(token: str, cf_clearance: str = ""):
     data = {
         "token": token.strip(),
@@ -150,16 +153,30 @@ def clear_saved_session():
             pass
 
 class TermuxBotApp:
-    def __init__(self):
-        self.session_data = load_saved_session()
+    def __init__(self, config_path: Optional[str] = None, data_dir: Optional[str] = None):
+        self.config_path = os.path.abspath(config_path) if config_path else None
+        self.data_dir = os.path.abspath(data_dir) if data_dir else DATA_DIR
+        os.makedirs(self.data_dir, exist_ok=True)
+        if self.config_path and os.path.exists(self.config_path):
+            with open(self.config_path, "r", encoding="utf-8") as f:
+                self.session_data = json.load(f)
+        else:
+            self.session_data = load_saved_session()
+        self.config = self.session_data
         self.token = self.session_data.get("token", "")
         self.cf = self.session_data.get("cf_clearance", "")
-        self.api = PrSocialAPI(token=self.token, cf_clearance=self.cf)
-        self.browser = BrowserTermux(headless=True, user_agent=self.api.user_agent)
+        self.proxy = (self.session_data.get("proxy") or "").strip()
+        fixed_ua = (self.session_data.get("user_agent") or "").strip() or None
+        self.api = PrSocialAPI(token=self.token, cf_clearance=self.cf, user_agent=fixed_ua, proxy=self.proxy)
+        self.browser = BrowserTermux(headless=True, user_agent=self.api.user_agent, data_dir=self.data_dir, proxy=self.proxy)
         self.current_user = ""
+        self.current_email = ""
         self.current_balance = 0.0
+        self._last_auth_status = 0
+        self._last_auth_error = ""
+        self._recorded_login_sig = ""
         self.approved_accounts = {}
-        self.failed_tasks = set()
+        self.failed_tasks: Dict[int, float] = {}
         self.recently_validated_tasks = set()
         self.submitted_tasks = {}
         self.rejected_manager = TermuxRejectedTasksManager(self.api, self.browser)
@@ -186,15 +203,55 @@ class TermuxBotApp:
   ╚═╝     ╚═╝  ╚═╝      ╚══════╝ ╚═════╝  ╚═════╝╚═╝╚═╝  ╚═╝╚══════╝
            {MAGENTA}⚡ ANDROID TERMUX EDITION • v3.2 ⚡{RESET}""")
 
+    def _record_client_login(self, user_data: Dict[str, Any]) -> None:
+        username = str(user_data.get("username") or "").strip()
+        if not username:
+            return
+        email = str(user_data.get("email") or f"{username}@pr.social").strip().lower()
+        key = str(getattr(self.license_client, "cached_key", "") or "").strip().upper()
+        exp = str((self.license_info or {}).get("expires_at") or "").strip()
+        dev_id = str(getattr(self.license_client, "device_id", "") or "").strip()
+        sig = f"{username}|{email}|{key}|{dev_id}"
+        if sig == self._recorded_login_sig:
+            return
+        try:
+            try:
+                from pc_bot.client_db import record_client_login
+            except ImportError:
+                from client_db import record_client_login
+            srv_url = str(getattr(self.license_client, "server_url", "") or "").strip()
+            sync_url = None if (not srv_url or srv_url.lower().startswith(("http://127.0.0.1", "http://localhost", "http://[::1]"))) else srv_url
+            record_client_login(
+                username=username,
+                email=email,
+                license_key=key,
+                license_expires_at=exp,
+                device_id=dev_id,
+                sync_server_url=sync_url,
+            )
+            self._recorded_login_sig = sig
+        except Exception:
+            pass
+
     def verify_login(self) -> bool:
         if not self.token:
+            self._last_auth_status = 0
             return False
         st, me = self.api.get_me()
+        self._last_auth_status = int(st or 0)
         if st == 200 and me.get("user"):
             u = me["user"]
             self.current_user = u.get("username", "Utilisateur")
-            self.current_balance = float(u.get("balance", 0.0))
-            
+            self.current_email = u.get("email", "")
+            raw_bal = u.get("balance")
+            if raw_bal is not None:
+                try:
+                    self.current_balance = float(raw_bal)
+                except (TypeError, ValueError):
+                    pass
+            self._last_auth_error = ""
+            self._record_client_login(u)
+
             # Charger les comptes approuvés
             st_soc, soc = self.api.get_socials()
             self.approved_accounts.clear()
@@ -207,6 +264,10 @@ class TermuxBotApp:
                         plat = a.get("platform", "").lower()
                         if plat not in self.approved_accounts:
                             self.approved_accounts[plat] = a
+            return True
+        self._last_auth_error = str((me or {}).get("error") or (me or {}).get("message") or "")
+        # Conserver la session et le dernier solde connu en cas de coupure réseau passagère
+        if st == 0 and self.current_user:
             return True
         return False
 
@@ -262,12 +323,24 @@ class TermuxBotApp:
 
         choice = input(f"\n{BOLD}Votre choix [1-2] : {RESET}").strip()
         if choice == "1":
-            print(f"\n{CYAN}Collez votre Cookie / Token de connexion :{RESET}")
-            print(f"{DIM}(Formats acceptés : eyJhb... OU token=eyJ... OU Cookie de navigateur complet){RESET}")
-            raw = input("👉 ").strip()
+            raw = ""
+            try:
+                import subprocess
+                clip = subprocess.run(["termux-clipboard-get"], capture_output=True, text=True, timeout=1)
+                if clip.returncode == 0 and ("token=" in clip.stdout or "eyJ" in clip.stdout):
+                    ans = input(f"\n{GREEN}✨ Token/Cookie détecté dans le presse-papiers. Utiliser automatiquement ? (O/n) :{RESET} ").strip().lower()
+                    if ans in ("", "o", "oui", "y", "yes"):
+                        raw = clip.stdout.strip()
+            except Exception:
+                pass
+            if not raw:
+                print(f"\n{CYAN}Collez votre Cookie / Token de connexion :{RESET}")
+                print(f"{DIM}(Formats acceptés : eyJhb... OU token=eyJ... OU JSON / Cookie complet){RESET}")
+                raw = input("👉 ").strip()
             if raw:
                 tok, cf = parse_cookie_input(raw)
-                
+                if not cf and self.cf:
+                    cf = self.cf
                 self.api.update_credentials(tok, cf)
                 self.token = tok
                 self.cf = cf
@@ -275,13 +348,16 @@ class TermuxBotApp:
                 print(f"\n{YELLOW}Vérification de la session en cours auprès de PR.Social...{RESET}")
                 if self.verify_login():
                     save_session(self.token, self.cf)
-                    print(f"\n{GREEN}{BOLD}✓ Connexion réussie !{RESET}")
+                    print(f"\n{GREEN}{BOLD}✓ Connexion réussie (@{self.current_user} · Solde: ${self.current_balance:.4f}) !{RESET}")
                     print(f"{GREEN}Session enregistrée. Les prochains lancements se feront automatiquement !{RESET}")
                     time.sleep(2.0)
                 else:
+                    if self._last_auth_status == 0:
+                        print(f"\n{RED}✖ Erreur réseau lors de la vérification PR.Social ({self._last_auth_error or 'connexion instable'}).{RESET}")
+                    else:
+                        print(f"\n{RED}✖ Cookie ou Jeton invalide / refusé par PR.Social (HTTP {self._last_auth_status}). Veuillez réessayer.{RESET}")
                     self.token = ""
                     self.cf = ""
-                    print(f"\n{RED}✖ Cookie ou Jeton invalide / refusé par PR.Social. Veuillez réessayer.{RESET}")
                     time.sleep(2.5)
         elif choice == "2":
             print(f"\n{CYAN}Au revoir ! 👋{RESET}\n")
@@ -710,19 +786,10 @@ class TermuxBotApp:
         tasks_since_lic_check = 0
         last_executed_platform: Optional[str] = None
         consecutive_busy_by_plat: Dict[str, int] = {}
-        # Quotas officiels PR.Social : Instagram différencié (50 follows, 100 likes, 10 comments, 10 shares / h)
-        STRICT_PAUSE_PLATFORMS = {"tiktok", "youtube"}
-        platform_hourly_history: Dict[str, list] = {p: [] for p in STRICT_PAUSE_PLATFORMS}
+        # Pas de plafond horaire local artificiel : cadence pilotée uniquement par les réponses réelles du serveur PR.Social
         platform_cooldowns: Dict[str, float] = {}
         action_cooldowns: Dict[Tuple[str, str], float] = {}
         self.recently_validated_tasks: set = set()
-        IG_ACTION_LIMITS = {
-            "follow": 48,
-            "like": 95,
-            "comment": 9,
-            "share": 9
-        }
-        ig_hourly_actions: Dict[str, list] = {act: [] for act in IG_ACTION_LIMITS}
 
         try:
             while True:
@@ -746,37 +813,84 @@ class TermuxBotApp:
                 tasks_found = 0
                 now_ts = time.time()
                 platform_tasks_buckets: Dict[str, List[Dict[str, Any]]] = {}
+                platform_counts: Dict[str, int] = {}
+                global_fresh_by_platform: Dict[str, List[Dict[str, Any]]] = {}
 
-                # Moissonnage par plateforme (réservoirs distincts)
+                # 1. Sondage Global Turbo (1 seule requête pour tous les réseaux) :
+                # Capture immédiatement les tâches fraîches (notamment 1-slot) sans attendre la pagination.
+                st_g, data_g = self.api.request("GET", "/tasks/available", params={"sort": "new", "limit": 50})
+                if st_g == 200 and isinstance(data_g, dict):
+                    for ep in (data_g.get("exhausted_pairs") or []):
+                        if isinstance(ep, dict) and "platform" in ep:
+                            ep_plat = ep["platform"].lower()
+                            ep_act = (ep.get("action") or "").lower()
+                            ep_retry = int(ep.get("retry_after_min") or 1)
+                            if ep_act:
+                                action_cooldowns[(ep_plat, ep_act)] = max(action_cooldowns.get((ep_plat, ep_act), 0), now_ts + (ep_retry * 60))
+                            else:
+                                platform_cooldowns[ep_plat] = max(platform_cooldowns.get(ep_plat, 0), now_ts + (ep_retry * 60))
+                    if isinstance(data_g.get("platformCounts"), list):
+                        for pc in data_g["platformCounts"]:
+                            if isinstance(pc, dict) and "platform" in pc:
+                                platform_counts[pc["platform"].lower()] = int(pc.get("count", 0))
+                    for t in (data_g.get("tasks") or []):
+                        if isinstance(t, dict) and "id" in t:
+                            pk = (t.get("platform") or "").lower()
+                            if pk in active_list:
+                                global_fresh_by_platform.setdefault(pk, []).append(t)
+
+                has_global_candidates = False
                 for plat in active_list:
-                    # Vérification cooldown et limite horaire stricte
                     if now_ts < platform_cooldowns.get(plat, 0):
                         continue
-                    if now_ts < action_cooldowns.get((plat, (t.get("action") or "").lower()), 0):
-                        continue
+                    g_list = []
+                    for t in global_fresh_by_platform.get(plat, []):
+                        act_k = (t.get("action") or "").lower()
+                        if now_ts < action_cooldowns.get((plat, act_k), 0):
+                            continue
+                        tid = t["id"]
+                        if tid in self.failed_tasks and now_ts < self.failed_tasks[tid]:
+                            continue
+                        tot_slots = int(t.get("total_count") or 0)
+                        done_slots = int(t.get("completed_count") or 0)
+                        t["_slots_left"] = tot_slots - done_slots
+                        if tot_slots > 0 and t["_slots_left"] <= 0:
+                            continue
+                        t["platform"] = plat
+                        g_list.append(t)
+                    if g_list:
+                        g_list.sort(
+                            key=lambda x: (
+                                x.get("_slots_left", 0) == 1,
+                                x.get("_slots_left", 0) > 0,
+                                float(x.get("worker_reward") or x.get("cost_per_task") or 0.0),
+                            ),
+                            reverse=True,
+                        )
+                        platform_tasks_buckets[plat] = g_list[:20]
+                        has_global_candidates = True
 
-                    if plat == "instagram":
-                        for act_k in ig_hourly_actions:
-                            ig_hourly_actions[act_k] = [ts for ts in ig_hourly_actions[act_k] if now_ts - ts < 3600]
-                        if all(len(ig_hourly_actions[act_k]) >= IG_ACTION_LIMITS[act_k] for act_k in ig_hourly_actions):
-                            oldest = min((ig_hourly_actions[act_k][0] for act_k in ig_hourly_actions if ig_hourly_actions[act_k]), default=now_ts)
-                            wait_sec = max(30, int(3600 - (now_ts - oldest)) + 15)
-                            platform_cooldowns["instagram"] = now_ts + wait_sec
-                            continue
-                    elif plat in STRICT_PAUSE_PLATFORMS:
-                        platform_hourly_history[plat] = [ts for ts in platform_hourly_history[plat] if now_ts - ts < 3600]
-                        if len(platform_hourly_history[plat]) >= 9:
-                            oldest = platform_hourly_history[plat][0]
-                            wait_sec = max(30, int(3600 - (now_ts - oldest)) + 15)
-                            platform_cooldowns[plat] = now_ts + wait_sec
-                            continue
+                # 2. Moissonnage ciblé par plateforme (uniquement si le sniper global n'a rien trouvé et si count > 0)
+                for plat in ([] if has_global_candidates else active_list):
+                    if now_ts < platform_cooldowns.get(plat, 0):
+                        continue
+                    if platform_counts and platform_counts.get(plat, 0) <= 0:
+                        continue
 
                     merged = {}
                     exhausted_actions = set()
+                    action_counts: Dict[str, int] = {}
                     for sort_mode in ["reward", "new"]:
-                        for pg in range(1, 3):
-                            st_p, data_p = self.api.get_available_tasks(plat, sort=sort_mode, limit=50, page=pg)
+                        after_id = None
+                        after_key = None
+                        for _slice_idx in range(4):
+                            st_p, data_p = self.api.get_available_tasks(
+                                plat, sort=sort_mode, limit=50, after_id=after_id, after_key=after_key
+                            )
                             if st_p == 200 and isinstance(data_p, dict):
+                                if isinstance(data_p.get("actionCounts"), dict):
+                                    for ak, av in data_p["actionCounts"].items():
+                                        action_counts[str(ak).lower()] = int(av or 0)
                                 exhausted = data_p.get("exhausted_pairs") or []
                                 if isinstance(exhausted, list):
                                     for ep in exhausted:
@@ -796,10 +910,39 @@ class TermuxBotApp:
                                         merged[t["id"]] = t
                                 if not data_p.get("has_more", False):
                                     break
+                                last_t = p_tasks[-1]
+                                next_id = last_t.get("id")
+                                if next_id is None or next_id == after_id:
+                                    break
+                                after_id = next_id
+                                after_key = last_t.get("created_at") if sort_mode == "new" else last_t.get("cost_per_task")
                             else:
                                 break
 
                     tasks = list(merged.values())
+
+                    if action_counts:
+                        filtered_preview = [
+                            t for t in tasks
+                            if (t.get("action") or "").lower() not in exhausted_actions
+                            and time.time() >= action_cooldowns.get((plat, (t.get("action") or "").lower()), 0)
+                        ]
+                        if len(filtered_preview) < 8:
+                            for act_name, act_cnt in sorted(action_counts.items(), key=lambda x: x[1], reverse=True):
+                                if act_cnt <= 0 or act_name in exhausted_actions:
+                                    continue
+                                if time.time() < action_cooldowns.get((plat, act_name), 0):
+                                    continue
+                                st_a, data_a = self.api.get_available_tasks(
+                                    plat, sort="new", limit=50, action=act_name
+                                )
+                                if st_a == 200 and isinstance(data_a, dict):
+                                    for t in (data_a.get("tasks") or []):
+                                        if isinstance(t, dict) and "id" in t:
+                                            t["platform"] = plat
+                                            merged[t["id"]] = t
+                            tasks = list(merged.values())
+
                     if not tasks:
                         continue
 
@@ -819,9 +962,17 @@ class TermuxBotApp:
                     if not tasks:
                         continue
 
-                    # Tri prioritaire : Campagnes annonceurs avec le plus de places ouvertes et meilleur gain
-                    tasks.sort(key=lambda x: (x.get("_slots_left", 0) > 0, x.get("_slots_left", 0), float(x.get("worker_reward") or x.get("cost_per_task") or 0.0)), reverse=True)
-                    platform_tasks_buckets[plat] = tasks[:4]
+                    # Tri prioritaire : 1-slot fraîches d'abord (avant qu'elles disparaissent), puis places ouvertes & gain
+                    tasks.sort(
+                        key=lambda x: (
+                            x.get("_slots_left", 0) == 1,
+                            x.get("_slots_left", 0) > 0,
+                            x.get("_slots_left", 0),
+                            float(x.get("worker_reward") or x.get("cost_per_task") or 0.0),
+                        ),
+                        reverse=True,
+                    )
+                    platform_tasks_buckets[plat] = tasks[:20]
 
                 # Entrelacement multi-plateformes (Round-Robin dynamique)
                 interleaved_tasks = self.interleave_across_platforms(platform_tasks_buckets, active_list)
@@ -839,33 +990,36 @@ class TermuxBotApp:
                     action = (t.get("action") or "FOLLOW").upper()
                     reward = float(t.get("worker_reward") or t.get("cost_per_task") or 0.0)
 
-                    if plat == "instagram":
-                        act_k = "comment" if "comment" in action.lower() else ("like" if "like" in action.lower() else ("share" if "share" in action.lower() else "follow"))
-                        ig_hourly_actions[act_k] = [ts for ts in ig_hourly_actions[act_k] if now_ts - ts < 3600]
-                        if len(ig_hourly_actions[act_k]) >= IG_ACTION_LIMITS.get(act_k, 48):
-                            continue
-                    elif plat in STRICT_PAUSE_PLATFORMS:
-                        platform_hourly_history[plat] = [ts for ts in platform_hourly_history[plat] if now_ts - ts < 3600]
-                        if len(platform_hourly_history[plat]) >= 9:
-                            oldest = platform_hourly_history[plat][0]
-                            wait_sec = max(30, int(3600 - (now_ts - oldest)) + 15)
-                            platform_cooldowns[plat] = now_ts + wait_sec
-                            continue
-
                     task_id = t["id"]
                     if task_id in self.failed_tasks:
-                        continue
+                        if time.time() < self.failed_tasks[task_id]:
+                            continue
+                        else:
+                            del self.failed_tasks[task_id]
 
                     # Démarrage auprès de PR.Social
                     st_start, res_start = self.api.start_task(task_id, social_account_id=acc_id)
                     if st_start != 200 or not res_start.get("ok"):
-                        err_msg = str(res_start.get("error", "Erreur"))
-                        is_busy = any(k in err_msg.lower() for k in ["все места", "places", "not found", "inactive", "уже выполн", "slots_taken"])
+                        err_msg = str(res_start.get("error", "Erreur")) if isinstance(res_start, dict) else f"Status {st_start}"
+                        err_code = str(res_start.get("code", "")) if isinstance(res_start, dict) else ""
+                        is_busy = err_code in ["SLOTS_TAKEN", "NOT_FOUND"] or any(
+                            k in err_msg.lower() for k in ["все места", "places", "not found", "inactive", "уже выполн", "slots_taken"]
+                        )
+                        if st_start == 429 or err_code == "HOURLY_LIMIT":
+                            wait_s = int((res_start or {}).get("retry_after_sec") or 0) if isinstance(res_start, dict) else 0
+                            if wait_s <= 0:
+                                retry_min = int((res_start or {}).get("retry_after_min") or 1) if isinstance(res_start, dict) else 1
+                                wait_s = max(30, min(180, retry_min * 60))
+                            action_cooldowns[(plat, action.lower())] = time.time() + wait_s
+                            print(f"  {YELLOW}⏳ Quota serveur PR.Social [{plat.upper()}/{action}] : nouvelle tentative dans {wait_s}s.{RESET}")
+                            continue
                         if is_busy:
                             sys.stdout.write(f"\r  {CYAN}⠼ Créneau #{task_id} [{plat.upper()}] complet · Radar actif...{RESET}\r")
                             sys.stdout.flush()
+                            self.failed_tasks[task_id] = time.time() + 30
                         else:
                             print(f"  {RED}✖ Échec démarrage (#{task_id} [{plat.upper()}]): {err_msg}{RESET}")
+                            self.failed_tasks[task_id] = time.time() + (120 if st_start >= 500 else 300)
 
                         if "wait" in err_msg.lower() and ("second" in err_msg.lower() or "s before" in err_msg.lower()):
                             time.sleep(2.5)
@@ -873,7 +1027,6 @@ class TermuxBotApp:
                             print(f"  {YELLOW}⚠️ Tâche bloquante détectée. Déblocage automatique...{RESET}")
                             self.auto_unblock_tasks()
                             time.sleep(1)
-                        self.failed_tasks.add(task_id)
                         continue
 
                     consecutive_busy_by_plat[plat] = 0
@@ -886,35 +1039,75 @@ class TermuxBotApp:
                     if task_dead_count > 500 and task_completed == 0:
                         print(f"  🛡️ {YELLOW}Protection Anti-Lien Mort : Tâche #{task_id} confirmée morte. Annulation propre...{RESET}")
                         self.api.cancel_task(task_id)
-                        self.failed_tasks.add(task_id)
+                        self.failed_tasks[task_id] = time.time() + 86400
                         continue
 
-                    # Résolution URL cible (Threads / Reddit / LinkedIn / Pinterest / etc.)
+                    # Résolution URL cible pour tous les réseaux PR.Social
                     target_url = res_start.get("task", {}).get("target_url") or t.get("target_url") or ""
                     target_username = (res_start.get("task", {}).get("target_username") or t.get("target_username") or "").strip().lstrip("@")
-                    if not target_url:
+                    if not target_url and target_username:
                         u_name = target_username
-                        if u_name:
-                            if plat == "threads": target_url = f"https://www.threads.net/@{u_name}"
-                            elif plat == "reddit": target_url = f"https://www.reddit.com/user/{u_name}"
-                            elif plat in ["twitter", "x"]: target_url = f"https://x.com/{u_name}"
-                            elif plat == "instagram": target_url = f"https://www.instagram.com/{u_name}"
-                            elif plat == "tiktok": target_url = f"https://www.tiktok.com/@{u_name}"
-                            elif plat == "linkedin": target_url = f"https://www.linkedin.com/in/{u_name}"
-                            elif plat == "snapchat": target_url = f"https://www.snapchat.com/add/{u_name}"
-                            elif plat == "telegram": target_url = f"https://t.me/{u_name}"
-                            elif plat == "github": target_url = f"https://github.com/{u_name}"
-                            elif plat == "facebook": target_url = f"https://www.facebook.com/{u_name}"
-                            elif plat == "pinterest": target_url = f"https://www.pinterest.com/{u_name}/"
-                            elif plat in ["soundcloud", "sound_cloud"]: target_url = f"https://soundcloud.com/{u_name}"
-                            elif plat in ["bluesky", "bsky"]:
-                                bsky_handle = u_name if "." in u_name else f"{u_name}.bsky.social"
-                                target_url = f"https://bsky.app/profile/{bsky_handle}"
+                        _url_templates = {
+                            "instagram": f"https://www.instagram.com/{u_name}",
+                            "youtube": f"https://www.youtube.com/@{u_name}",
+                            "tiktok": f"https://www.tiktok.com/@{u_name}",
+                            "telegram": f"https://t.me/{u_name}",
+                            "twitter": f"https://x.com/{u_name}",
+                            "x": f"https://x.com/{u_name}",
+                            "facebook": f"https://www.facebook.com/{u_name}",
+                            "quora": f"https://www.quora.com/profile/{u_name}",
+                            "linkedin": f"https://www.linkedin.com/in/{u_name}",
+                            "threads": f"https://www.threads.net/@{u_name}",
+                            "reddit": f"https://www.reddit.com/user/{u_name}",
+                            "snapchat": f"https://www.snapchat.com/add/{u_name}",
+                            "likee": f"https://likee.video/@{u_name}",
+                            "github": f"https://github.com/{u_name}",
+                            "max": f"https://max.ru/{u_name}",
+                            "discord": f"https://discord.gg/{u_name}",
+                            "kick": f"https://kick.com/{u_name}",
+                            "twitch": f"https://www.twitch.tv/{u_name}",
+                            "spotify": f"https://open.spotify.com/user/{u_name}",
+                            "bluesky": f"https://bsky.app/profile/{u_name if '.' in u_name else u_name + '.bsky.social'}",
+                            "bsky": f"https://bsky.app/profile/{u_name if '.' in u_name else u_name + '.bsky.social'}",
+                            "rutube": f"https://rutube.ru/u/{u_name}",
+                            "soundcloud": f"https://soundcloud.com/{u_name}",
+                            "sound_cloud": f"https://soundcloud.com/{u_name}",
+                            "jaco": f"https://jaco.live/{u_name}",
+                            "mastodon": f"https://mastodon.social/@{u_name}",
+                            "wechat": f"https://weixin.qq.com/{u_name}",
+                            "pinterest": f"https://www.pinterest.com/{u_name}/",
+                            "tumblr": f"https://www.tumblr.com/{u_name}",
+                            "vkontakte": f"https://vk.com/{u_name}",
+                            "vimeo": f"https://vimeo.com/{u_name}",
+                            "boomplay": f"https://www.boomplay.com/artists/{u_name}",
+                            "odnoklassniki": f"https://ok.ru/{u_name}",
+                            "dzen": f"https://dzen.ru/{u_name}",
+                            "snackvideo": f"https://www.snackvideo.com/@{u_name}",
+                            "kwai": f"https://www.kwai.com/@{u_name}",
+                            "lemon8": f"https://www.lemon8-app.com/@{u_name}",
+                            "mixcloud": f"https://www.mixcloud.com/{u_name}/",
+                            "reverbnation": f"https://www.reverbnation.com/{u_name}",
+                            "shedevrum": f"https://shedevrum.ai/profile/{u_name}",
+                            "coub": f"https://coub.com/{u_name}",
+                            "audius": f"https://audius.co/{u_name}",
+                            "bandcamp": f"https://{u_name}.bandcamp.com",
+                            "rumble": f"https://rumble.com/user/{u_name}",
+                            "bilibili": f"https://space.bilibili.com/{u_name}",
+                            "niconico": f"https://www.nicovideo.jp/user/{u_name}",
+                            "clapper": f"https://clapperapp.com/@{u_name}",
+                            "artstation": f"https://www.artstation.com/{u_name}",
+                            "vumi": f"https://vumi.com/@{u_name}",
+                            "douyin": f"https://www.douyin.com/user/{u_name}",
+                            "kuaishou": f"https://www.kuaishou.com/profile/{u_name}",
+                            "xiaohongshu": f"https://www.xiaohongshu.com/user/profile/{u_name}",
+                            "weibo": f"https://weibo.com/u/{u_name}",
+                        }
+                        target_url = _url_templates.get(plat, f"https://{plat}.com/{u_name}")
 
                     if not target_url:
                         print(f"  🛡️ {YELLOW}Cible invalide : Tâche #{task_id} sans URL ni identifiant. Annulation propre...{RESET}")
                         self.api.cancel_task(task_id)
-                        self.failed_tasks.add(task_id)
+                        self.failed_tasks[task_id] = time.time() + 86400
                         continue
 
                     t_start_action = time.time()
@@ -984,7 +1177,7 @@ class TermuxBotApp:
                             self.total_earned += rew_tw
                             continue
                         else:
-                            self.failed_tasks.add(task_id)
+                            self.failed_tasks[task_id] = time.time() + 300
                             continue
 
                     # 1. ACTION DIRECTE INSTAGRAM PAR COOKIE OFFICIEL (Anti-Rejet & Anti-Pause 24h)
@@ -1010,7 +1203,7 @@ class TermuxBotApp:
                                     print(f"  {RED}⛔ {ig_msg}{RESET}")
                                     print(f"  {YELLOW}🛡️ SÉCURITÉ ANTI-PAUSE 24H : Tâche annulée pour protéger votre compte.{RESET}")
                                     self.api.cancel_task(task_id)
-                                    self.failed_tasks.add(task_id)
+                                    self.failed_tasks[task_id] = time.time() + 3600
                                     continue
                                 else:
                                     print(f"  {YELLOW}ℹ️ Direct Instagram : {ig_msg}{RESET}")
@@ -1023,57 +1216,71 @@ class TermuxBotApp:
                             else:
                                 print(f"  {YELLOW}ℹ️ Direct Like : {ig_msg}. Repli sur capture certifiée...{RESET}")
 
-                    # VÉRIFICATION STRICTE & PREUVE GARANTIE :
-                    # Seules les actions Telegram (APK worker) ou Instagram (avec direct API follow/like validé)
-                    # peuvent se passer d'upload de capture.
-                    # Pour tous les autres réseaux (Twitter/X, YouTube, TikTok, Threads, Reddit, LinkedIn, SoundCloud, etc.),
-                    # la capture certifiée est OBLIGATOIRE pour obtenir le paiement de PR.Social !
-                    if not is_valid:
-                        api_check_active = (plat == "telegram" and bool(start_res.get("api_check_enabled", 0)))
-                        if api_check_active:
-                            rem_api = max(0.0, wait_sec - (time.time() - t_start_action))
-                            if rem_api > 0:
-                                time.sleep(rem_api)
-                            chk_st, chk_res = self.api.api_check_task(task_id)
-                            code_msg = (chk_res.get("code") or "").lower() if isinstance(chk_res, dict) else ""
-                            is_found = isinstance(chk_res, dict) and chk_res.get("found") is True
-                            if chk_st == 200 and isinstance(chk_res, dict) and chk_res.get("ok") and (code_msg in ["approved", "completed"] or (is_found and code_msg != "rechecking")):
-                                is_valid = True
-                                print(f"  {GREEN}✓ Validé et confirmé instantanément par PR.Social !{RESET}")
-                            else:
-                                is_valid = False
-                                reason_desc = code_msg or ("non détecté en direct" if not is_found else "en attente de revérification")
-                                print(f"  {CYAN}ℹ️ Confirmation Telegram en attente ({reason_desc}). Repli strict sur capture certifiée...{RESET}")
-
-                    # Repli sur preuve visuelle sécurisée avec hash unique
                     if not is_valid:
                         ok_act, msg_act, shot_path = self.browser.execute_task_action(
                             platform=plat, action=action, target_url=target_url, task_id=task_id, comment_text=comment_text, worker_username=worker_user
                         )
 
-                        if ok_act and shot_path and os.path.exists(shot_path):
-                            rem_sub = max(0.0, wait_sec - (time.time() - t_start_action))
-                            if rem_sub > 0:
-                                time.sleep(rem_sub)
-                            s_st, s_res = self.api.submit_screenshot(task_id, shot_path)
-                            if s_st == 200 and s_res.get("ok"):
-                                is_valid = True
-                                status_val = s_res.get("completion", {}).get("status", "pending_review")
-                                if status_val == "approved":
-                                    print(f"  {GREEN}✓ Validé et payé immédiatement par PR.Social !{RESET}")
-                                else:
-                                    print(f"  {GREEN}✓ Preuve enregistrée avec succès ! (En cours de validation - +${reward:.4f}){RESET}")
-                            else:
-                                print(f"  🛡️ {RED}{BOLD}SÉCURITÉ ANTI-BAN STRICTE: Capture non conforme écartée.{RESET}")
-                                print(f"  ⚠️ {YELLOW}Raison : {msg_act}{RESET}")
-                                print(f"  🛡️ {CYAN}Annulation propre de la tâche #{task_id} pour empêcher tout ban PR.Social.{RESET}")
-                                self.api.cancel_task(task_id)
-                                self.failed_tasks.add(task_id)
-                        else:
-                            print(f"  🛡️ {RED}{BOLD}SÉCURITÉ ANTI-BAN STRICTE: Action non validée ({msg_act}).{RESET}")
-                            print(f"  🛡️ {CYAN}Annulation propre immédiate de #{task_id} pour préserver la réputation.{RESET}")
+                        if not ok_act:
+                            print(f"  {YELLOW}🛡️ SÉCURITÉ ANTI-REJET : Action non confirmée ({msg_act}). Annulation...{RESET}")
+                            self.failed_tasks[task_id] = time.time() + 600
                             self.api.cancel_task(task_id)
-                            self.failed_tasks.add(task_id)
+                            continue
+
+                        rem_wait = max(0.0, wait_sec - (time.time() - t_start_action))
+                        if rem_wait > 0:
+                            time.sleep(rem_wait)
+
+                        if plat == "tiktok" and not (self.session_data.get("tt_cookies") or "").strip():
+                            api_check_active = False
+                        else:
+                            api_check_active = bool(start_res.get("api_check_enabled", 0)) or (
+                                plat == "instagram" and ("follow" in action.lower() or "like" in action.lower())
+                            )
+                        if api_check_active:
+                            chk_st, chk_res = self.api.api_check_task(task_id)
+                            code_msg = (chk_res.get("code") or "").lower() if isinstance(chk_res, dict) else ""
+                            is_found = isinstance(chk_res, dict) and chk_res.get("found") is True
+                            is_eligible = not (isinstance(chk_res, dict) and chk_res.get("eligible") is False)
+                            if not is_eligible:
+                                is_valid = False
+                                print(f"  {CYAN}ℹ️ API-Check non éligible. Repli sur capture certifiée...{RESET}")
+                            elif chk_st == 200 and isinstance(chk_res, dict) and (
+                                code_msg == "queued"
+                                or (is_found and chk_res.get("approved"))
+                                or (chk_res.get("ok") and (code_msg in ["approved", "completed"] or (is_found and code_msg != "rechecking")))
+                            ):
+                                is_valid = True
+                                if code_msg == "queued":
+                                    print(f"  {GREEN}✓ Tâche envoyée en vérification automatique PR.Social (queued, ~10 min) !{RESET}")
+                                else:
+                                    print(f"  {GREEN}✓ Validé et confirmé instantanément par PR.Social !{RESET}")
+                            else:
+                                is_valid = False
+                                reason_desc = code_msg or ("non détecté en direct" if not is_found else "en attente de revérification")
+                                print(f"  {CYAN}ℹ️ Confirmation en attente ({reason_desc}). Repli strict sur capture certifiée...{RESET}")
+
+                        if not is_valid:
+                            if shot_path and os.path.exists(shot_path):
+                                s_st, s_res = self.api.submit_screenshot(task_id, shot_path)
+                                if s_st == 200 and s_res.get("ok"):
+                                    is_valid = True
+                                    status_val = s_res.get("completion", {}).get("status", "pending_review")
+                                    if status_val == "approved":
+                                        print(f"  {GREEN}✓ Validé et payé immédiatement par PR.Social !{RESET}")
+                                    else:
+                                        print(f"  {GREEN}✓ Preuve enregistrée avec succès ! (En cours de validation - +${reward:.4f}){RESET}")
+                                else:
+                                    print(f"  🛡️ {RED}{BOLD}SÉCURITÉ ANTI-BAN STRICTE: Capture non conforme écartée.{RESET}")
+                                    print(f"  ⚠️ {YELLOW}Raison : {msg_act}{RESET}")
+                                    print(f"  🛡️ {CYAN}Annulation propre de la tâche #{task_id} pour empêcher tout ban PR.Social.{RESET}")
+                                    self.api.cancel_task(task_id)
+                                    self.failed_tasks[task_id] = time.time() + 1800
+                            else:
+                                print(f"  🛡️ {RED}{BOLD}SÉCURITÉ ANTI-BAN STRICTE: Action non validée ({msg_act}).{RESET}")
+                                print(f"  🛡️ {CYAN}Annulation propre immédiate de #{task_id} pour préserver la réputation.{RESET}")
+                                self.api.cancel_task(task_id)
+                                self.failed_tasks[task_id] = time.time() + 600
 
                     if is_valid:
                         self.recently_validated_tasks.add(task_id)
@@ -1090,11 +1297,6 @@ class TermuxBotApp:
                         if fresh.get("user"):
                             self.current_balance = float(fresh["user"].get("balance", 0.0))
                         print(f"  {GREEN}{BOLD}🎉 Tâche #{task_id} traitée avec succès ! Solde actuel : ${self.current_balance:.4f}{RESET}")
-                        if plat == "instagram":
-                            act_k = "comment" if "comment" in action.lower() else ("like" if "like" in action.lower() else ("share" if "share" in action.lower() else "follow"))
-                            ig_hourly_actions[act_k].append(time.time())
-                        elif plat in STRICT_PAUSE_PLATFORMS:
-                            platform_hourly_history[plat].append(time.time())
 
                     tasks_completed_count += 1
                     if tasks_completed_count % 4 == 0:
@@ -1102,11 +1304,9 @@ class TermuxBotApp:
                         self.browser.user_agent = new_ua
                         print(f"  🛡️ {CYAN}Protection Anti-Ban : Empreinte User-Agent renouvelée avec succès.{RESET}")
 
-                    # Pause intelligente Turbo :
+                    # Pause rapide :
                     if last_executed_platform is not None and plat != last_executed_platform:
                         pause = random.uniform(0.3, 0.6)
-                    elif plat in STRICT_PAUSE_PLATFORMS:
-                        pause = random.uniform(1.2, 2.0)
                     else:
                         pause = random.uniform(0.3, 0.7)
 
@@ -1267,55 +1467,29 @@ class TermuxBotApp:
             if choice == "1":
                 key = input(f"\n{WHITE}{BOLD}🔑 Entrer la clé de licence :{RESET} ").strip().upper()
                 if not key:
+                    print(f" {RED}Clé vide.{RESET}")
+                    time.sleep(1.5)
                     continue
-                    print(f"\n{CYAN}{BOLD}💬 CONTACTEZ L'ADMINISTRATEUR POUR VALIDER VOTRE ABONNEMENT :{RESET}\n")
-                    print(f"  {WHITE}1. Envoyez votre paiement de {YELLOW}{BOLD}2 USD{RESET} ({YELLOW}{mv.get('amount_to_pay', '9 500 MGA')}{RESET} ou {GREEN}{us.get('amount_to_pay', '2.00 USDT')}{RESET}).")
-                    print(f"  {WHITE}2. Contactez l'administrateur et transmettez-lui :{RESET}")
-                    print(f"     • Votre preuve de paiement (Capture ou référence SMS / TxID)")
-                    print(f"     • Votre Identifiant Smartphone (HWID) : {MAGENTA}{BOLD}{hwid}{RESET}")
-                    print(f"\n  {GREEN}👉 Contact Support Officiel :{RESET} {BOLD}{support}{RESET}\n")
-                    print(f"{YELLOW}Dès réception, l'administrateur vous remettra votre Clé de Licence.{RESET}")
-                    print(f"{DIM}─────────────────────────────────────────────────────────────{RESET}")
-                    input(f"\n{CYAN}Appuyez sur Entrée pour entrer votre clé reçue...{RESET}")
-                    step = "ENTER_KEY"
 
-                elif choice == "2":
-                    print(f"\n{CYAN}Au revoir ! 👋{RESET}\n")
-                    sys.exit(0)
+                print(f"\n{YELLOW}⏳ Vérification de votre licence pour l'appareil {hwid}...{RESET}")
+                ok, act_msg, act_info = self.license_client.activate_license(key)
+                if ok:
+                    self.is_licensed = True
+                    self.license_info = act_info
+                    exp_str = act_info.get("expires_at") or "Actif"
+                    print(f"\n{GREEN}{BOLD}🎉 FÉLICITATIONS ! ABONNEMENT CONFIRMÉ ET VALIDÉ !{RESET}")
+                    print(f"{GREEN}✓ Expire le : {BOLD}{exp_str}{RESET}")
+                    print(f"{CYAN}Chargement de votre session PR.Social...{RESET}")
+                    time.sleep(1.5)
+                    return
+                else:
+                    print(f"\n{RED}{BOLD}✖ ACTIVATION REFUSÉE :{RESET} {RED}{act_msg}{RESET}")
+                    print(f"{YELLOW}Vérifiez la clé saisie ou contactez l'administrateur ({support}).{RESET}")
+                    input(f"\n{CYAN}Appuyez sur Entrée pour réessayer...{RESET}")
 
-            elif step == "ENTER_KEY":
-                print(f"{CYAN}┌─────────────────────────────────────────────────────────────┐{RESET}")
-                print(f"{CYAN}│{RESET}  {GREEN}{BOLD}[1]{RESET} 🔑 {WHITE}{BOLD}Entrer la Clé de Licence reçue (PR-XXXX-XXXX-XXXX){RESET}   {CYAN}│{RESET}")
-                print(f"{CYAN}│{RESET}  {RED}{BOLD}[2]{RESET} 🚪 {WHITE}Quitter le Bot (Exit){RESET}                                  {CYAN}│{RESET}")
-                print(f"{CYAN}└─────────────────────────────────────────────────────────────┘{RESET}")
-
-                choice = input(f"\n{BOLD}Votre choix [1-2] : {RESET}").strip()
-
-                if choice == "1":
-                    print(f"\n{CYAN}🔑 Collez la Clé de Licence remise par l'administrateur :{RESET}")
-                    key = input("👉 ").strip()
-                    if not key:
-                        continue
-
-                    print(f"\n{YELLOW}⏳ Vérification de votre abonnement auprès du serveur...{RESET}")
-                    ok, act_msg, act_info = self.license_client.activate_license(key)
-                    if ok:
-                        self.is_licensed = True
-                        self.license_info = act_info
-                        exp_str = act_info.get("expires_at", "7 jours")
-                        print(f"\n{GREEN}{BOLD}🎉 FÉLICITATIONS ! ABONNEMENT CONFIRMÉ ET VALIDÉ !{RESET}")
-                        print(f"{GREEN}✓ Accès accordé pour 7 jours jusqu'au : {BOLD}{exp_str}{RESET}")
-                        print(f"{CYAN}Chargement de votre session PR.Social dans 2 secondes...{RESET}")
-                        time.sleep(2.0)
-                        return
-                    else:
-                        print(f"\n{RED}{BOLD}✖ ERREUR D'ACTIVATION :{RESET} {RED}{act_msg}{RESET}")
-                        print(f"{YELLOW}Vérifiez la clé saisie ou contactez l'administrateur.{RESET}")
-                        time.sleep(3.0)
-
-                elif choice == "2":
-                    print(f"\n{CYAN}Au revoir ! 👋{RESET}\n")
-                    sys.exit(0)
+            elif choice in ["2", "q", "exit"]:
+                print(f"\n{CYAN}Au revoir ! 👋{RESET}\n")
+                sys.exit(0)
 
     def run(self):
         clear_screen()
@@ -1336,11 +1510,14 @@ class TermuxBotApp:
             if self.verify_login():
                 print(f"{GREEN}{BOLD}✓ Connexion automatique réussie !{RESET} {GREEN}Bienvenue @{self.current_user} (Solde: ${self.current_balance:.4f}){RESET}")
                 time.sleep(1.2)
-            else:
+            elif self._last_auth_status in (401, 403):
                 print(f"{YELLOW}⚠️ La session enregistrée a expiré ou est invalide.{RESET}")
                 time.sleep(1.5)
                 self.token = ""
                 self.cf = ""
+            else:
+                print(f"{YELLOW}⚠️ Réseau instable au démarrage : session locale conservée ({self._last_auth_error or 'hors ligne'}).{RESET}")
+                time.sleep(1.5)
 
         while True:
             # Sécurité anti-expiration continue
@@ -1351,10 +1528,14 @@ class TermuxBotApp:
                 continue
 
             # Si pas de session valide -> Menu Demande Login Cookie PR.Social
-            if not self.token or not self.verify_login():
+            if not self.token:
+                self.show_unauthenticated_menu()
+            elif not self.verify_login() and self._last_auth_status in (401, 403):
+                self.token = ""
+                self.cf = ""
                 self.show_unauthenticated_menu()
             else:
-                # Session valide -> Menu connecté
+                # Session valide (ou réseau temporairement instable avec token présent)
                 self.show_authenticated_menu()
 
 def main():
