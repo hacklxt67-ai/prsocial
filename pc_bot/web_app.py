@@ -39,7 +39,7 @@ if parent_dir not in sys.path:
     sys.path.insert(0, parent_dir)
 
 from fastapi import FastAPI, HTTPException, Request, Response
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel
 import uvicorn
 
@@ -1110,6 +1110,14 @@ def index():
         with open(WEB_UI_PATH, "r", encoding="utf-8") as f:
             return HTMLResponse(f.read(), headers={"Cache-Control": "no-store, no-cache, must-revalidate"})
     return HTMLResponse("<h1>Interface Web introuvable</h1>", status_code=404)
+
+
+@app.get("/login-bg.mp4")
+def login_bg_video():
+    video_path = os.path.join(os.path.dirname(WEB_UI_PATH), "login-bg.mp4")
+    if os.path.isfile(video_path):
+        return FileResponse(video_path, media_type="video/mp4", headers={"Cache-Control": "public, max-age=86400"})
+    return Response(status_code=404)
 
 
 _SYSTEM_METRICS_LOCK = threading.Lock()
