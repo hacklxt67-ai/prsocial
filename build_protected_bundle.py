@@ -21,6 +21,10 @@ import random
 import hashlib
 import json
 import types
+import secrets
+
+
+PUBLIC_ALLOWED_FILES = {".gitignore", ".lic_registry.json", "README.md", "bot.py", "version.json"}
 
 class ASTCleaner(ast.NodeTransformer):
     """Purge absolue de tous les docstrings, annotations et métadonnées du code."""
@@ -69,10 +73,31 @@ def clean_source_code(source: str) -> str:
         print(f"Warning during AST cleaning: {e}")
         return source
 
-def compute_polynomial_seed() -> int:
-    """Génère une graine maîtresse dérivée d'un polynôme complexe."""
-    raw = sum([(i**3 * 83 + i**2 * 47 + 109) % 251 for i in range(24)]) * 65539 + 784321
+def compute_polynomial_seed(params: dict) -> int:
+    """Génère une graine maîtresse dérivée d'un polynôme unique à chaque compilation."""
+    a, b, c, mod, mult, add = (
+        params["a"],
+        params["b"],
+        params["c"],
+        params["mod"],
+        params["mult"],
+        params["add"],
+    )
+    raw = sum([(i**3 * a + i**2 * b + c) % mod for i in range(24)]) * mult + add
     return raw & 0x7FFFFFFF
+
+
+def generate_build_params() -> dict:
+    return {
+        "a": 50 + secrets.randbelow(190),
+        "b": 20 + secrets.randbelow(150),
+        "c": 40 + secrets.randbelow(180),
+        "mod": secrets.choice([241, 251, 257, 263, 269, 271]),
+        "mult": 45000 + secrets.randbelow(50000),
+        "add": 100000 + secrets.randbelow(800000),
+        "kstep": 17 + secrets.randbelow(80),
+        "rot": 1 + (secrets.randbelow(6)),
+    }
 
 def generate_sbox(seed: int):
     rng = random.Random(seed)
@@ -83,36 +108,78 @@ def generate_sbox(seed: int):
         inv_sbox[v] = i
     return sbox, inv_sbox
 
-def rolling_armored_encrypt(data: bytes, master_seed: int) -> bytes:
+def rolling_armored_encrypt(data: bytes, master_seed: int, kstep: int = 47, rot: int = 3) -> bytes:
     sbox, _ = generate_sbox(master_seed)
-    # Étape 1 : Substitution S-Box + Inversion des Nibbles (4-bits) + Rotation binaire 3-bits
+    # Étape 1 : Substitution S-Box + Inversion des Nibbles (4-bits) + Rotation binaire dynamique
+    inv_rot = 8 - rot
     stage1 = bytearray(len(data))
     for i, b in enumerate(data):
         sub = sbox[b]
         nib = ((sub & 0x0F) << 4) | ((sub & 0xF0) >> 4)
-        stage1[i] = ((nib << 3) | (nib >> 5)) & 0xFF
+        stage1[i] = ((nib << rot) | (nib >> inv_rot)) & 0xFF
 
     # Étape 2 : Chiffrement dynamique par chaîne de blocs (CBC Rolling Keystream)
     out = bytearray(len(stage1))
     prev = (master_seed & 0xFF)
     for i, b in enumerate(stage1):
-        h = hashlib.sha256(bytes([prev, (i * 47) & 0xFF, (master_seed >> 9) & 0xFF])).digest()
+        h = hashlib.sha256(bytes([prev, (i * kstep) & 0xFF, (master_seed >> 9) & 0xFF])).digest()
         k = h[i % 32]
         enc_b = b ^ k
         out[i] = enc_b
         prev = enc_b
     return bytes(out)
 
+
+def verify_public_repo_hygiene(public_dir: str) -> None:
+    """Vérifie qu'aucun code source privé ou fichier sensible ne se trouve dans le dépôt public."""
+    if not os.path.isdir(public_dir):
+        return
+    unexpected = []
+    for entry in os.listdir(public_dir):
+        if entry in {".git", "__pycache__"}:
+            continue
+        if entry not in PUBLIC_ALLOWED_FILES:
+            unexpected.append(entry)
+    if unexpected:
+        raise RuntimeError(
+            f"Sécurité dépôt public : fichiers non autorisés détectés dans {public_dir} : {', '.join(sorted(unexpected))}"
+        )
+    if os.path.isdir(os.path.join(public_dir, ".git")):
+        import subprocess
+        try:
+            res = subprocess.run(
+                ["git", "-C", public_dir, "ls-files"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if res.returncode == 0:
+                tracked = {line.strip() for line in res.stdout.splitlines() if line.strip()}
+                extra_tracked = tracked - PUBLIC_ALLOWED_FILES
+                if extra_tracked:
+                    raise RuntimeError(
+                        f"Sécurité dépôt public : fichiers suivis non autorisés dans {public_dir} : {', '.join(sorted(extra_tracked))}"
+                    )
+        except OSError:
+            pass
+
+
 def build_single_file_obfuscated(output_path: str):
     base_dir = os.path.dirname(os.path.abspath(__file__))
     pc_dir = os.path.join(base_dir, "pc_bot")
     termux_dir = os.path.join(base_dir, "termux_bot")
 
+    # Ordre topologique strict : dépendances fondamentales en premier avant les modules consommateurs.
     modules_to_bundle = [
         ("user_agents", os.path.join(termux_dir, "user_agents.py")),
+        ("license_key_format", os.path.join(termux_dir, "license_key_format.py")),
+        ("license_registry", os.path.join(termux_dir, "license_registry.py")),
+        ("client_db", os.path.join(pc_dir, "client_db.py")),
         ("pr_api", os.path.join(pc_dir, "pr_api.py")),
+        ("multi_account_manager", os.path.join(termux_dir, "multi_account_manager.py")),
         ("license_client", os.path.join(termux_dir, "license_client.py")),
         ("license_manager", os.path.join(pc_dir, "license_manager.py")),
+        ("account_orchestrator", os.path.join(pc_dir, "account_orchestrator.py")),
         ("browser_bot", os.path.join(pc_dir, "browser_bot.py")),
         ("profile_sentinel", os.path.join(pc_dir, "profile_sentinel.py")),
         ("profile_auto_completer", os.path.join(pc_dir, "profile_auto_completer.py")),
@@ -149,9 +216,15 @@ def build_single_file_obfuscated(output_path: str):
     # 2. Compression zlib niveau 9 (maximum)
     compressed = zlib.compress(raw_payload, 9)
 
-    # 3. Graine maîtresse polynomiale et chiffrement renforcé
-    master_seed = compute_polynomial_seed()
-    encrypted = rolling_armored_encrypt(compressed, master_seed)
+    # 3. Graine maîtresse polynomiale unique par build et chiffrement renforcé
+    build_params = generate_build_params()
+    master_seed = compute_polynomial_seed(build_params)
+    encrypted = rolling_armored_encrypt(
+        compressed,
+        master_seed,
+        kstep=build_params["kstep"],
+        rot=build_params["rot"],
+    )
 
     # 4. Double encodage Base85 + Base64
     b85 = base64.b85encode(encrypted)
@@ -226,7 +299,7 @@ for _bad_mod in ["pdb", "bdb", "dis", "inspect", "pydevd", "debugpy", "uncompyle
         _0x_shred()
 
 # [DÉRIVATION DYNAMIQUE DE LA CLÉ MAÎTRESSE]
-_K = sum([(i**3 * 83 + i**2 * 47 + 109) % 251 for i in range(24)]) * 65539 + 784321 & 0x7FFFFFFF
+_K = sum([(i**3 * {build_params['a']} + i**2 * {build_params['b']} + {build_params['c']}) % {build_params['mod']} for i in range(24)]) * {build_params['mult']} + {build_params['add']} & 0x7FFFFFFF
 _S = "{sig}"
 _P = (
 {payload_str}
@@ -255,14 +328,14 @@ def _boot():
         _stage1 = bytearray(len(_enc))
         _prev = (_K & 0xFF)
         for _i, _b in enumerate(_enc):
-            _h = hashlib.sha256(bytes([_prev, (_i * 47) & 0xFF, (_K >> 9) & 0xFF])).digest()
+            _h = hashlib.sha256(bytes([_prev, (_i * {build_params['kstep']}) & 0xFF, (_K >> 9) & 0xFF])).digest()
             _stage1[_i] = _b ^ _h[_i % 32]
             _prev = _b
 
         # [INVERSION BIT-ROTATION & NIBBLE-SWAP]
         _dec = bytearray(len(_stage1))
         for _i, _b in enumerate(_stage1):
-            _rot_rev = ((_b >> 3) | (_b << 5)) & 0xFF
+            _rot_rev = ((_b >> {build_params['rot']}) | (_b << {8 - build_params['rot']})) & 0xFF
             _nib_rev = ((_rot_rev & 0x0F) << 4) | ((_rot_rev & 0xF0) >> 4)
             _dec[_i] = _inv_sbox[_nib_rev]
 
@@ -330,7 +403,9 @@ if __name__ == "__main__":
     base = os.path.dirname(os.path.abspath(__file__))
     out_public = os.path.join(base, "dist_public", "bot.py")
     out_root = os.path.join(base, "bot.py")
+    verify_public_repo_hygiene(os.path.join(base, "dist_public"))
     build_single_file_obfuscated(out_public)
+    verify_public_repo_hygiene(os.path.join(base, "dist_public"))
     import shutil
     try:
         shutil.copy2(out_public, out_root)

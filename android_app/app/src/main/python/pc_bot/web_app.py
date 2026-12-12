@@ -1285,13 +1285,132 @@ def api_system_metrics():
     return {"available": True, "cpu": round(cpu, 1), "ram": round(ram, 1), "network_mbps": round(rate, 3)}
 
 
+APP_VERSION = "1.0.1 Pro"
+GITHUB_PUBLIC_REPO = "Baggio67/media.sc"
+GITHUB_VERSION_URL = f"https://raw.githubusercontent.com/{GITHUB_PUBLIC_REPO}/main/version.json"
+GITHUB_COMMITS_URL = f"https://api.github.com/repos/{GITHUB_PUBLIC_REPO}/commits/main"
+
+
+def _parse_semver_tuple(ver: str):
+    nums = [int(x) for x in re.findall(r"\d+", str(ver or ""))]
+    return tuple(nums[:4]) if nums else (0,)
+
+
+def _local_git_head_short() -> str:
+    try:
+        if not os.path.isdir(os.path.join(parent_dir, ".git")):
+            return ""
+        res = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=parent_dir,
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        return res.stdout.strip() if res.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
 @app.get("/api/system/settings-info")
 def api_system_settings_info():
     """Return safe local paths/version metadata for the Settings page."""
     return {
-        "version": "1.0.0 Pro",
+        "version": APP_VERSION,
+        "git_commit": _local_git_head_short(),
+        "repo": GITHUB_PUBLIC_REPO,
         "data_path": os.path.abspath(ACCOUNTS_BASE_DIR),
         "accounts_path": os.path.abspath(ACCOUNTS_BASE_DIR),
+    }
+
+
+@app.get("/api/system/check-updates")
+def api_system_check_updates():
+    """Check GitHub public telemetry (version.json + latest commit) for available updates."""
+    import requests as _req
+    local_commit = _local_git_head_short()
+    remote_version = ""
+    bot_version = ""
+    remote_commit = ""
+    notes = ""
+    download_url = f"https://github.com/{GITHUB_PUBLIC_REPO}"
+    bot_raw_url = f"https://raw.githubusercontent.com/{GITHUB_PUBLIC_REPO}/main/bot.py"
+    source = "github"
+
+    try:
+        r = _req.get(GITHUB_VERSION_URL, timeout=6, headers={"Cache-Control": "no-cache"})
+        if r.status_code == 200:
+            data = r.json()
+            remote_version = str(data.get("version") or "").strip()
+            bot_version = str(data.get("bot_version") or "").strip()
+            notes = str(data.get("notes") or "").strip()
+            download_url = str(data.get("download_url") or download_url).strip()
+            bot_raw_url = str(data.get("bot_raw_url") or bot_raw_url).strip()
+    except Exception:
+        pass
+
+    try:
+        rc = _req.get(GITHUB_COMMITS_URL, timeout=6, headers={"Accept": "application/vnd.github+json"})
+        if rc.status_code == 200:
+            cdata = rc.json()
+            remote_commit = str(cdata.get("sha") or "")[:7]
+            if not notes:
+                notes = str((cdata.get("commit") or {}).get("message") or "").splitlines()[0][:140]
+    except Exception:
+        pass
+
+    if not remote_version and not remote_commit:
+        return {
+            "ok": False,
+            "current_version": APP_VERSION,
+            "local_commit": local_commit,
+            "update_available": False,
+            "error": "Impossible de joindre GitHub pour le moment.",
+        }
+
+    ver_newer = bool(remote_version and _parse_semver_tuple(remote_version) > _parse_semver_tuple(APP_VERSION))
+    commit_newer = bool(local_commit and remote_commit and local_commit != remote_commit)
+    update_available = ver_newer or (not remote_version and commit_newer)
+
+    return {
+        "ok": True,
+        "source": source,
+        "current_version": APP_VERSION,
+        "local_commit": local_commit,
+        "remote_version": remote_version or APP_VERSION,
+        "bot_version": bot_version,
+        "remote_commit": remote_commit,
+        "update_available": update_available,
+        "notes": notes,
+        "download_url": download_url,
+        "bot_raw_url": bot_raw_url,
+        "checked_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+
+
+@app.post("/api/system/apply-update")
+def api_system_apply_update():
+    """Apply safe GitHub update when running from git workspace, or return download link."""
+    git_dir = os.path.join(parent_dir, ".git")
+    if os.path.isdir(git_dir):
+        try:
+            import certifi as _certifi
+            cmd = ["git", "-c", "http.sslBackend=openssl", "-c", f"http.sslCAInfo={_certifi.where()}", "pull", "--ff-only"]
+        except Exception:
+            cmd = ["git", "pull", "--ff-only"]
+        try:
+            res = subprocess.run(cmd, cwd=parent_dir, capture_output=True, text=True, timeout=25)
+            if res.returncode == 0:
+                return {"ok": True, "mode": "git", "message": (res.stdout or "Mis à jour avec succès.").strip(), "restart_required": True}
+            return {"ok": False, "mode": "git", "message": (res.stderr or res.stdout or "Échec git pull").strip()}
+        except Exception as exc:
+            return {"ok": False, "mode": "git", "message": str(exc)}
+    return {
+        "ok": True,
+        "mode": "portable",
+        "message": "Téléchargez la dernière version depuis le dépôt GitHub.",
+        "download_url": f"https://github.com/{GITHUB_PUBLIC_REPO}",
+        "restart_required": False,
     }
 
 

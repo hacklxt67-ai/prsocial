@@ -2189,7 +2189,22 @@
     async function copySettingsDataPath(){try{const text=document.getElementById('settingsDataPath').textContent;if(!text||text==='—')throw new Error();await navigator.clipboard.writeText(text);toast('Chemin copié.');}catch(_){toast('Impossible de copier le chemin.');}}
     async function testSettingsConnection(){const out=document.getElementById('settingsNetworkResult');out.textContent='Test de connexion en cours…';try{await api('/api/system/metrics');out.textContent='Connexion au serveur local réussie.';toast('Connexion locale opérationnelle.');}catch(e){out.textContent=`Échec de connexion : ${e.message}`;toast('Le test de connexion a échoué.');}}
     async function runSettingsDiagnostic(){const out=document.getElementById('settingsDiagnosticResult');out.textContent='Diagnostic en cours…';try{const [m,info]=await Promise.all([api('/api/system/metrics'),api('/api/system/settings-info')]);out.textContent=m.available?`Serveur local opérationnel · CPU ${Number(m.cpu).toFixed(0)} % · RAM ${Number(m.ram).toFixed(0)} % · v${info.version}`:`Serveur opérationnel · métriques système indisponibles · v${info.version}`;toast('Diagnostic terminé.');}catch(e){out.textContent=`Diagnostic impossible : ${e.message}`;}}
-    async function checkSettingsUpdates(){const out=document.getElementById('settingsUpdateResult');out.textContent='Vérification locale en cours…';try{const info=await api('/api/system/settings-info');out.textContent=`Version installée : ${info.version} · service de mise à jour non configuré.`;}catch(e){out.textContent=`Vérification impossible : ${e.message}`;}}
+    async function checkSettingsUpdates(){
+      const out=document.getElementById('settingsUpdateResult');
+      out.textContent='Vérification GitHub en cours…';
+      try{
+        const u=await api('/api/system/check-updates');
+        if(!u.ok){out.textContent=`Version installée : ${u.current_version} · ${u.error||'GitHub indisponible'}`;return;}
+        const cTag=u.remote_commit?` (${u.remote_commit})`:'';
+        if(u.update_available){
+          out.innerHTML=`Mise à jour disponible : <b>v${u.remote_version}</b>${cTag}${u.notes?` — ${u.notes}`:''} · <a href="${u.download_url||'https://github.com/Baggio67/media.sc'}" target="_blank" rel="noopener noreferrer" style="color:#38bdf8;text-decoration:underline">Télécharger</a>`;
+          toast(`Nouvelle version disponible : v${u.remote_version}`);
+        }else{
+          out.textContent=`À jour · v${u.current_version}${cTag}`;
+          toast('Votre logiciel est à jour.');
+        }
+      }catch(e){out.textContent=`Vérification impossible : ${e.message}`;}
+    }
     function resetAppSettings(){if(!confirm('Réinitialiser les préférences de cette interface ?'))return;localStorage.removeItem(APP_SETTINGS_KEY);loadAppSettings();toast('Paramètres réinitialisés.');}
     async function loadSettingsSystemInfo(){
       if(settingsInfoLoaded)return;
@@ -4003,6 +4018,7 @@
       scheduleWorkerPoll(500);
       refreshSystemMetrics();
       setTimeout(()=>{if(document.visibilityState==='visible')refreshSystemMetrics();},750);
+      setTimeout(()=>{api('/api/system/check-updates').then(u=>{if(u&&u.ok&&u.update_available)toast(`Mise à jour disponible sur GitHub : v${u.remote_version}`);}).catch(()=>{});},3500);
       setInterval(()=>{if(document.visibilityState==='visible')refreshSystemMetrics();},IS_ANDROID_WEBVIEW?2500:3000);
       setInterval(()=>{if(document.visibilityState==='visible')refreshRuntimeLicense();},10000);
       setInterval(updateClock,1000);
