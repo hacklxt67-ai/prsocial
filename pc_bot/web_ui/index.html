@@ -1085,7 +1085,7 @@
 </head>
 <body class="auth-pending">
   <section id="loginScreen" class="auth-screen has-bg-video" aria-labelledby="authTitle">
-    <video class="auth-bg-video" autoplay muted loop playsinline preload="auto" aria-hidden="true" onerror="this.closest('#loginScreen')?.classList.remove('has-bg-video');this.remove();"><source src="/login-bg.mp4" type="video/mp4"/></video>
+    <video class="auth-bg-video" src="/login-bg.mp4" poster="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" autoplay muted loop playsinline preload="auto" aria-hidden="true" oncanplay="this.play().catch(()=>{})" onerror="this.closest('#loginScreen')?.classList.remove('has-bg-video');this.remove();"></video>
     <div class="auth-bg-scrim" aria-hidden="true"></div>
     <div class="auth-nebula" aria-hidden="true"></div>
     <div class="auth-stars" aria-hidden="true"></div>

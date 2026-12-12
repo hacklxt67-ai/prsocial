@@ -1,0 +1,76 @@
+plugins {
+    id 'com.android.application'
+    id 'com.chaquo.python'
+}
+
+android {
+    namespace 'com.prsocial.bot'
+    compileSdk 34
+    buildToolsVersion '36.0.0'
+
+    defaultConfig {
+        applicationId 'com.prsocial.bot'
+        minSdk 24
+        targetSdk 34
+        versionCode 15
+        versionName '1.2.2'
+        ndk { abiFilters 'arm64-v8a', 'armeabi-v7a' }
+    }
+
+    sourceSets { main { assets.srcDirs += ['src/main/assets'] } }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+chaquopy {
+    defaultConfig {
+        version = '3.11'
+        buildPython System.getenv('PR_ANDROID_BUILD_PYTHON') ?: 'python'
+        pip {
+            install 'requests==2.32.3'
+            install 'Pillow==11.0.0'
+            install 'fastapi==0.115.6'
+            install 'pydantic==1.10.21'
+            install 'uvicorn==0.34.0'
+        }
+    }
+}
+
+// Package the same backend and Web UI used by the Windows portable build.
+def repoRoot = file('../..')
+tasks.register('copyBotSources', Copy) {
+    from(new File(repoRoot, 'pc_bot')) {
+        exclude 'web_ui/**'
+        exclude '__pycache__/**'
+        exclude '*.pyc'
+    }
+    into "$projectDir/src/main/python/pc_bot"
+}
+tasks.register('copyTermuxSources', Copy) {
+    from(new File(repoRoot, 'termux_bot')) {
+        exclude '__pycache__/**'
+        exclude '*.pyc'
+    }
+    // Ship the latest encrypted/signed HWID entitlement snapshot for offline
+    // first launch; online checks still refresh and enforce admin revocations.
+    from(new File(repoRoot, '.lic_registry.json')) {
+        rename { 'license_registry_snapshot.json' }
+    }
+    into "$projectDir/src/main/python/termux_bot"
+}
+tasks.register('copyWebUi', Copy) {
+    from(new File(repoRoot, 'pc_bot/web_ui')) {
+        include 'index.html', 'login-bg.mp4'
+    }
+    into "$projectDir/src/main/assets/web_ui"
+}
+tasks.named('preBuild').configure { dependsOn 'copyBotSources', 'copyTermuxSources', 'copyWebUi' }
+tasks.configureEach {
+    if (name.endsWith('PythonSources')) {
+        dependsOn 'copyBotSources', 'copyTermuxSources'
+    }
+}
+
