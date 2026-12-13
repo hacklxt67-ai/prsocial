@@ -351,6 +351,7 @@ class AFreeWorkerManager:
             try:
                 _log(f"Mode [{speed_key.upper()}] ({d_min:.2f}-{d_max:.2f}s) · Méthodes : {', '.join(selected_actions)}")
                 _get_live_stars(force_log=True)
+                empty_page_streak = 0
 
                 while not stop_ev.is_set():
                     did_work = False
@@ -363,9 +364,36 @@ class AFreeWorkerManager:
                         need_shorts = any(not _is_in_cooldown(m) for m in (enabled & {"like_short", "comment", "follow_user"}))
                         need_longs = any(not _is_in_cooldown(m) for m in (enabled & {"like_long", "comment", "follow_user"}))
                         need_posts = any(not _is_in_cooldown(m) for m in (enabled & {"react", "follow_user"}))
+                        MAX_SHORT_OFFSET = 500
+                        MAX_LONG_OFFSET = 400
+                        MAX_FEED_OFFSET = 300
+                        # Toujours re-scanner start=0 régulièrement pour capter immédiatement les nouvelles tâches
+                        if empty_page_streak > 0 and empty_page_streak % 4 == 0:
+                            offsets["shorts"] = 0
+                            offsets["longs"] = 0
+                            offsets["posts"] = 0
+                            offsets["channels"] = 0
+                        only_like_shorts = (
+                            "like_short" in enabled
+                            and not _is_in_cooldown("like_short")
+                            and _is_in_cooldown("comment")
+                            and _is_in_cooldown("follow_user")
+                        )
+                        only_like_longs = (
+                            "like_long" in enabled
+                            and not _is_in_cooldown("like_long")
+                            and _is_in_cooldown("comment")
+                            and _is_in_cooldown("follow_user")
+                        )
                         if need_shorts:
+                            if offsets["shorts"] >= MAX_SHORT_OFFSET:
+                                offsets["shorts"] = 0
                             st_v, shorts = api.get_newest_shorts(
-                                pages=2, limit=25, exclude_liked=False, exclude_own=True, start_offset=offsets["shorts"]
+                                pages=2,
+                                limit=25,
+                                exclude_liked=only_like_shorts,
+                                exclude_own=True,
+                                start_offset=offsets["shorts"],
                             )
                             if st_v in (401, 403):
                                 _log(f"Session refusée (HTTP {st_v}). Reconnectez ce compte.")
@@ -374,17 +402,33 @@ class AFreeWorkerManager:
                                 if _handle_rate_limit(None, "lecture shorts"):
                                     break
                                 continue
-                            offsets["shorts"] = (offsets["shorts"] + len(shorts)) if shorts else 0
+                            if not shorts:
+                                offsets["shorts"] = 0
+                            else:
+                                next_off = offsets["shorts"] + len(shorts)
+                                offsets["shorts"] = 0 if next_off >= MAX_SHORT_OFFSET else next_off
                         if need_longs:
+                            if offsets["longs"] >= MAX_LONG_OFFSET:
+                                offsets["longs"] = 0
                             st_l, longs = api.get_newest_longvideos(
-                                pages=2, limit=20, exclude_liked=False, exclude_own=True, start_offset=offsets["longs"]
+                                pages=2,
+                                limit=20,
+                                exclude_liked=only_like_longs,
+                                exclude_own=True,
+                                start_offset=offsets["longs"],
                             )
                             if st_l == 429:
                                 if _handle_rate_limit(None, "lecture vidéos longues"):
                                     break
                                 continue
-                            offsets["longs"] = (offsets["longs"] + len(longs)) if longs else 0
+                            if not longs:
+                                offsets["longs"] = 0
+                            else:
+                                next_off = offsets["longs"] + len(longs)
+                                offsets["longs"] = 0 if next_off >= MAX_LONG_OFFSET else next_off
                         if need_posts:
+                            if offsets["posts"] >= MAX_FEED_OFFSET:
+                                offsets["posts"] = 0
                             cached_p = feed_cache.get("posts")
                             if cached_p and now_ts - cached_p[0] < 60.0:
                                 posts = cached_p[1]
@@ -396,7 +440,11 @@ class AFreeWorkerManager:
                                     continue
                                 if st_p == 200:
                                     feed_cache["posts"] = (now_ts, posts)
-                                    offsets["posts"] = (offsets["posts"] + len(posts)) if posts else 0
+                                    if not posts:
+                                        offsets["posts"] = 0
+                                    else:
+                                        next_off = offsets["posts"] + len(posts)
+                                        offsets["posts"] = 0 if next_off >= MAX_FEED_OFFSET else next_off
                     except (requests.ConnectionError, requests.Timeout) as exc:
                         network_failures += 1
                         pause = min(60.0, 2.0 ** min(network_failures, 6))
@@ -422,7 +470,11 @@ class AFreeWorkerManager:
                                     break
                             elif st_ch == 200:
                                 feed_cache["channels"] = (time.time(), channels)
-                                offsets["channels"] = (offsets["channels"] + len(channels)) if channels else 0
+                                if not channels:
+                                    offsets["channels"] = 0
+                                else:
+                                    next_ch = offsets["channels"] + len(channels)
+                                    offsets["channels"] = 0 if next_ch >= 300 else next_ch
                             done_ch = 0
                             for ch in channels:
                                 if done_ch >= 15 or _is_in_cooldown("follow_channel") or stop_ev.is_set():
@@ -464,9 +516,11 @@ class AFreeWorkerManager:
                             seen_cand.add(str(uid))
                             candidate_uids.append(uid)
                         done_u = 0
+                        checked_u = 0
                         for uid in candidate_uids:
-                            if done_u >= 15 or _is_in_cooldown("follow_user") or stop_ev.is_set():
+                            if done_u >= 15 or checked_u >= 12 or _is_in_cooldown("follow_user") or stop_ev.is_set():
                                 break
+                            checked_u += 1
                             try:
                                 if api.is_following_user(uid):
                                     seen_map["followed_user_ids"].add(str(uid))
@@ -489,13 +543,15 @@ class AFreeWorkerManager:
                     if "comment" in enabled and not _is_in_cooldown("comment") and not stop_ev.is_set():
                         comment_targets = [(v, False) for v in shorts] + [(v, True) for v in longs]
                         done_c = 0
+                        checked_c = 0
                         for v, is_long in comment_targets:
-                            if done_c >= 12 or _is_in_cooldown("comment") or stop_ev.is_set():
+                            if done_c >= 12 or checked_c >= 12 or _is_in_cooldown("comment") or stop_ev.is_set():
                                 break
                             vid = _item_id(v)
                             c_key = f"{'L' if is_long else 'S'}:{vid}"
                             if vid is None or c_key in seen_map["commented_ids"] or str(vid) in seen_map["commented_ids"]:
                                 continue
+                            checked_c += 1
                             try:
                                 if api.has_user_commented(vid, is_long=is_long):
                                     seen_map["commented_ids"].add(c_key)
@@ -605,17 +661,16 @@ class AFreeWorkerManager:
                             wait_s = min(30.0, max(4.0, soonest))
                             _log(f"Toutes les méthodes sont en pause (cooldown) — reprise dans {wait_s:.0f}s...")
                         else:
-                            if empty_page_streak <= 4:
-                                wait_s = 0.5
+                            if empty_page_streak % 4 == 0:
+                                wait_s = 4.0
                                 _log(
-                                    f"Page épuisée — saut rapide vers la suivante "
-                                    f"(shorts={offsets['shorts']}, longs={offsets['longs']}, posts={offsets['posts']})..."
+                                    f"Retour page 0 (nouvelles tâches · pause {wait_s:.0f}s)..."
                                 )
                             else:
-                                wait_s = min(10.0, 2.0 + (empty_page_streak - 4) * 1.5)
+                                wait_s = 0.4
                                 _log(
-                                    f"Analyse des pages suivantes (pause {wait_s:.0f}s · "
-                                    f"shorts={offsets['shorts']}, longs={offsets['longs']}, posts={offsets['posts']})..."
+                                    f"Saut rapide page suivante "
+                                    f"(shorts={offsets['shorts']}/500, longs={offsets['longs']}/400, posts={offsets['posts']}/300)..."
                                 )
                         if stop_ev.wait(wait_s):
                             break
