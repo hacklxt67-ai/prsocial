@@ -128,16 +128,29 @@ class TermuxLicenseClient:
 
         if not (_is_mobile_or_termux() and _is_local_server_url(self.server_url)):
             try:
-                resp = requests.post(url, json=payload, timeout=1.2)
-                data = resp.json()
-                is_valid = bool(data.get("is_valid", False))
-                msg = data.get("message", "Réponse serveur")
-                info = data.get("info", {})
-                if not is_valid:
-                    status = info.get("status", "REVOKED")
-                    if status in ["REVOKED", "NOT_FOUND", "EXPIRED"]:
+                resp = requests.post(url, json=payload, timeout=4.0)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    is_valid = bool(data.get("is_valid", False))
+                    msg = data.get("message", "Réponse serveur")
+                    info = data.get("info", {}) if isinstance(data.get("info"), dict) else {}
+                    status = str(info.get("status") or ("ACTIVE" if is_valid else "REVOKED")).upper()
+                    if not is_valid and status == "UNUSED":
+                        act_resp = requests.post(
+                            f"{self.server_url}/api/v1/license/activate",
+                            json={"license_key": key, "device_id": self.device_id},
+                            timeout=4.0,
+                        )
+                        if act_resp.status_code == 200:
+                            act_data = act_resp.json()
+                            if act_data.get("ok"):
+                                return True, act_data.get("message", "Licence activée."), act_data.get("info", {})
+                    if is_valid:
+                        return True, msg, info
+                    if status in ["REVOKED", "EXPIRED", "DELETED", "DEVICE_MISMATCH"]:
                         self.clear_saved_key()
-                return is_valid, msg, info
+                        return False, msg, info
+                    # Si NOT_FOUND sur Netlify, laisser le fallback .lic_registry.json vérifier
             except Exception:
                 pass
 

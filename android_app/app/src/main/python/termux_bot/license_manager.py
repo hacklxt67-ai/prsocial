@@ -521,26 +521,40 @@ class UniversalLicenseManager:
                 r = requests.post(
                     f"{self.server_url}/api/v1/license/verify",
                     json={"license_key": key, "device_id": self.device_id},
-                    timeout=1.2
+                    timeout=4.0
                 )
                 if r.status_code == 200:
                     server_checked = True
                     data = r.json()
                     is_valid = bool(data.get("is_valid", False))
                     msg = data.get("message", "")
-                    info = data.get("info", {})
+                    info = data.get("info", {}) if isinstance(data.get("info"), dict) else {}
+                    status = str(info.get("status") or ("ACTIVE" if is_valid else "REVOKED")).upper()
 
-                    if not is_valid:
-                        # L'ADMIN A RÉVOQUÉ OU SUPPRIMÉ LA LICENCE
-                        status = info.get("status", "REVOKED")
-                        if status in ["REVOKED", "NOT_FOUND", "EXPIRED"]:
-                            self.clear_saved_key()
-                            self.blacklist_key(key)
+                    if not is_valid and status == "UNUSED":
+                        act_r = requests.post(
+                            f"{self.server_url}/api/v1/license/activate",
+                            json={"license_key": key, "device_id": self.device_id},
+                            timeout=4.0
+                        )
+                        if act_r.status_code == 200:
+                            act_d = act_r.json()
+                            if act_d.get("ok"):
+                                self.unblacklist_key(key)
+                                return True, act_d.get("message", "Licence activée."), act_d.get("info", {})
+
+                    if is_valid:
+                        # Licence confirmée active par le serveur
+                        self.unblacklist_key(key)
+                        return True, msg or "Licence vérifiée et active auprès du serveur.", info
+
+                    if status in ["REVOKED", "EXPIRED", "DELETED", "DEVICE_MISMATCH"]:
+                        # L'ADMIN A RÉVOQUÉ OU EXPIRÉ LA LICENCE
+                        self.clear_saved_key()
+                        self.blacklist_key(key)
                         return False, f"⛔ {msg}", info
-
-                    # Licence confirmée active par le serveur
-                    self.unblacklist_key(key)
-                    return True, msg or "Licence vérifiée et active auprès du serveur.", info
+                    # Si NOT_FOUND sur Netlify, laisser le fallback .lic_registry.json vérifier
+                    server_checked = False
             except Exception:
                 # Le serveur central est momentanément inaccessible
                 server_checked = False
