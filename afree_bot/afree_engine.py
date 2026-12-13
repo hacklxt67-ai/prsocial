@@ -429,22 +429,19 @@ class AFreeWorkerManager:
                         if need_posts:
                             if offsets["posts"] >= MAX_FEED_OFFSET:
                                 offsets["posts"] = 0
-                            cached_p = feed_cache.get("posts")
-                            if cached_p and now_ts - cached_p[0] < 60.0:
-                                posts = cached_p[1]
+                            st_p, posts = api.get_posts(start=offsets["posts"], limit=50)
+                            if st_p == 429:
+                                if _handle_rate_limit(None, "lecture posts"):
+                                    break
+                                continue
+                            elif st_p == 200:
+                                if not posts:
+                                    offsets["posts"] = 0
+                                else:
+                                    next_off = offsets["posts"] + len(posts)
+                                    offsets["posts"] = 0 if next_off >= MAX_FEED_OFFSET else next_off
                             else:
-                                st_p, posts = api.get_posts(start=offsets["posts"], limit=50)
-                                if st_p == 429:
-                                    if _handle_rate_limit(None, "lecture posts"):
-                                        break
-                                    continue
-                                if st_p == 200:
-                                    feed_cache["posts"] = (now_ts, posts)
-                                    if not posts:
-                                        offsets["posts"] = 0
-                                    else:
-                                        next_off = offsets["posts"] + len(posts)
-                                        offsets["posts"] = 0 if next_off >= MAX_FEED_OFFSET else next_off
+                                _log(f"Lecture posts impossible (HTTP {st_p}).")
                     except (requests.ConnectionError, requests.Timeout) as exc:
                         network_failures += 1
                         pause = min(60.0, 2.0 ** min(network_failures, 6))
@@ -454,27 +451,22 @@ class AFreeWorkerManager:
                         continue
                     network_failures = 0
 
-                    # 1) +5★ Abonnement chaîne (cache 60s + cooldown 429/0★)
+                    # 1) +5★ Abonnement chaîne (pagination directe + cooldown 429/0★)
                     if "follow_channel" in enabled and not _is_in_cooldown("follow_channel") and not stop_ev.is_set():
-                        cached_c = feed_cache.get("channels")
-                        if cached_c and time.time() - cached_c[0] < 60.0:
-                            st_ch, channels = 200, cached_c[1]
-                        else:
-                            try:
-                                st_ch, channels = api.get_channels(start=offsets["channels"], limit=50)
-                            except (requests.ConnectionError, requests.Timeout):
-                                channels = []
-                                st_ch = 0
-                            if st_ch == 429:
-                                if _handle_rate_limit("follow_channel", "lecture chaînes"):
-                                    break
-                            elif st_ch == 200:
-                                feed_cache["channels"] = (time.time(), channels)
-                                if not channels:
-                                    offsets["channels"] = 0
-                                else:
-                                    next_ch = offsets["channels"] + len(channels)
-                                    offsets["channels"] = 0 if next_ch >= 300 else next_ch
+                        try:
+                            st_ch, channels = api.get_channels(start=offsets["channels"], limit=50)
+                        except (requests.ConnectionError, requests.Timeout):
+                            channels = []
+                            st_ch = 0
+                        if st_ch == 429:
+                            if _handle_rate_limit("follow_channel", "lecture chaînes"):
+                                break
+                        elif st_ch == 200:
+                            if not channels:
+                                offsets["channels"] = 0
+                            else:
+                                next_ch = offsets["channels"] + len(channels)
+                                offsets["channels"] = 0 if next_ch >= 300 else next_ch
                             done_ch = 0
                             for ch in channels:
                                 if done_ch >= 15 or _is_in_cooldown("follow_channel") or stop_ev.is_set():
@@ -631,7 +623,10 @@ class AFreeWorkerManager:
                             if done_r >= 15 or _is_in_cooldown("react") or stop_ev.is_set():
                                 break
                             pid = _item_id(p)
-                            if pid is None or str(pid) in seen_map["reacted_post_ids"]:
+                            owner = p.get("userId") or p.get("authorId")
+                            if pid is None or (owner is not None and str(owner) == str(cfg.get("userId"))):
+                                continue
+                            if str(pid) in seen_map["reacted_post_ids"]:
                                 continue
                             if api.has_user_reacted_post(p):
                                 seen_map["reacted_post_ids"].add(str(pid))
