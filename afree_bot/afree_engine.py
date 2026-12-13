@@ -117,7 +117,7 @@ def _item_id(item: Dict[str, Any]) -> Any:
 SPEED_PRESETS: Dict[str, tuple] = {
     "normal": (2.2, 3.8),
     "rapide": (1.2, 2.2),
-    "turbo": (0.25, 0.45),
+    "turbo": (0.10, 0.22),
 }
 
 
@@ -353,24 +353,29 @@ class AFreeWorkerManager:
                 _log(f"Mode [{speed_key.upper()}] ({d_min:.2f}-{d_max:.2f}s) · Méthodes : {', '.join(selected_actions)}")
                 _get_live_stars(force_log=True)
                 empty_page_streak = 0
+                deep_offsets = {"shorts": 25, "longs": 20, "posts": 50, "channels": 50}
 
                 while not stop_ev.is_set():
                     did_work = False
                     shorts: List[Dict[str, Any]] = []
                     longs: List[Dict[str, Any]] = []
                     posts: List[Dict[str, Any]] = []
+                    channels: List[Dict[str, Any]] = []
 
                     try:
                         now_ts = time.time()
                         need_shorts = any(not _is_in_cooldown(m) for m in (enabled & {"like_short", "comment", "follow_user"}))
                         need_longs = any(not _is_in_cooldown(m) for m in (enabled & {"like_long", "comment", "follow_user"}))
                         need_posts = any(not _is_in_cooldown(m) for m in (enabled & {"react", "follow_user"}))
-                        # Priorité absolue aux tâches les plus récentes du jour (page 0) :
-                        # 2 cycles sur page 0, puis 1 balayage rapide page 1 (25/20/50), puis retour immédiat page 0.
-                        scan_page1 = (empty_page_streak > 0 and empty_page_streak % 3 == 0)
-                        short_start = 25 if scan_page1 else 0
-                        long_start = 20 if scan_page1 else 0
-                        post_start = 50 if scan_page1 else 0
+                        need_channels = ("follow_channel" in enabled and not _is_in_cooldown("follow_channel"))
+
+                        # Alternance Sniper Page 0 (nouveautés du jour) + Chasse Profonde (anciennes pages jusqu'à 1500)
+                        use_deep = (empty_page_streak > 0 and empty_page_streak % 2 == 0)
+                        short_start = deep_offsets["shorts"] if use_deep else 0
+                        long_start = deep_offsets["longs"] if use_deep else 0
+                        post_start = deep_offsets["posts"] if use_deep else 0
+                        chan_start = deep_offsets["channels"] if use_deep else 0
+
                         only_like_shorts = (
                             "like_short" in enabled
                             and not _is_in_cooldown("like_short")
@@ -405,12 +410,16 @@ class AFreeWorkerManager:
                         def _fetch_posts():
                             return api.get_posts(start=post_start, limit=50)
 
+                        def _fetch_channels():
+                            return api.get_channels(start=chan_start, limit=50)
+
                         rate_limited = False
                         auth_failed = False
-                        with ThreadPoolExecutor(max_workers=3) as pool:
+                        with ThreadPoolExecutor(max_workers=4) as pool:
                             fut_s = pool.submit(_fetch_shorts) if need_shorts else None
                             fut_l = pool.submit(_fetch_longs) if need_longs else None
                             fut_p = pool.submit(_fetch_posts) if need_posts else None
+                            fut_ch = pool.submit(_fetch_channels) if need_channels else None
                             if fut_s is not None:
                                 st_v, shorts = fut_s.result()
                                 if st_v in (401, 403):
@@ -422,6 +431,8 @@ class AFreeWorkerManager:
                                     else:
                                         rate_limited = True
                                 offsets["shorts"] = short_start
+                                if use_deep:
+                                    deep_offsets["shorts"] = 25 if (not shorts or deep_offsets["shorts"] + 25 >= 1500) else deep_offsets["shorts"] + 25
                             if not auth_failed and not rate_limited and fut_l is not None:
                                 st_l, longs = fut_l.result()
                                 if st_l == 429:
@@ -430,6 +441,8 @@ class AFreeWorkerManager:
                                     else:
                                         rate_limited = True
                                 offsets["longs"] = long_start
+                                if use_deep:
+                                    deep_offsets["longs"] = 20 if (not longs or deep_offsets["longs"] + 20 >= 1500) else deep_offsets["longs"] + 20
                             if not auth_failed and not rate_limited and fut_p is not None:
                                 st_p, posts = fut_p.result()
                                 if st_p == 429:
@@ -440,6 +453,16 @@ class AFreeWorkerManager:
                                 elif st_p != 200:
                                     _log(f"Lecture posts impossible (HTTP {st_p}).")
                                 offsets["posts"] = post_start
+                                if use_deep:
+                                    deep_offsets["posts"] = 50 if (not posts or deep_offsets["posts"] + 50 >= 1500) else deep_offsets["posts"] + 50
+                            if not auth_failed and not rate_limited and fut_ch is not None:
+                                st_ch, channels = fut_ch.result()
+                                if st_ch == 429:
+                                    if _handle_rate_limit("follow_channel", "lecture chaînes"):
+                                        auth_failed = True
+                                offsets["channels"] = chan_start
+                                if use_deep:
+                                    deep_offsets["channels"] = 50 if (not channels or deep_offsets["channels"] + 50 >= 1500) else deep_offsets["channels"] + 50
                         if auth_failed:
                             break
                         if rate_limited:
@@ -453,48 +476,112 @@ class AFreeWorkerManager:
                         continue
                     network_failures = 0
 
-                    # 1) +5★ Abonnement chaîne (pagination directe + cooldown 429/0★)
-                    if "follow_channel" in enabled and not _is_in_cooldown("follow_channel") and not stop_ev.is_set():
-                        try:
-                            st_ch, channels = api.get_channels(start=offsets["channels"], limit=50)
-                        except (requests.ConnectionError, requests.Timeout):
-                            channels = []
-                            st_ch = 0
-                        if st_ch == 429:
-                            if _handle_rate_limit("follow_channel", "lecture chaînes"):
+                    # 1) PRIORITÉ ABSOLUE : +1★ J'aime vidéos courtes
+                    if "like_short" in enabled and not _is_in_cooldown("like_short") and not stop_ev.is_set():
+                        done_ls = 0
+                        for v in shorts:
+                            if done_ls >= 25 or _is_in_cooldown("like_short") or stop_ev.is_set():
                                 break
-                        elif st_ch == 200:
-                            if not channels:
-                                offsets["channels"] = 0
-                            else:
-                                next_ch = offsets["channels"] + len(channels)
-                                offsets["channels"] = 0 if next_ch >= 300 else next_ch
-                            done_ch = 0
-                            for ch in channels:
-                                if done_ch >= 15 or _is_in_cooldown("follow_channel") or stop_ev.is_set():
-                                    break
-                                cid = _item_id(ch)
-                                owner = ch.get("userId") or ch.get("ownerId") or ch.get("creatorId")
-                                if cid is None or (owner is not None and str(owner) == str(cfg.get("userId"))):
-                                    continue
-                                if str(cid) in seen_map["followed_channel_ids"]:
-                                    continue
-                                if bool(ch.get("isFollowing") or ch.get("following") or ch.get("isSubscribed") or ch.get("subscribed") or ch.get("isFollowed")):
-                                    seen_map["followed_channel_ids"].add(str(cid))
-                                    continue
-                                did_work = True
-                                done_ch += 1
-                                status = _perform(
-                                    "follow_channel",
-                                    "Abonnement chaîne",
-                                    cid,
-                                    "followed_channel_ids",
-                                    lambda cid=cid: api.follow_channel(cid, follow=True),
-                                )
-                                if status in ("abort", "retry_later"):
-                                    break
+                            vid = _item_id(v)
+                            if vid is None or str(vid) in seen_map["liked_ids"]:
+                                continue
+                            if bool(v.get("isLiked") or v.get("liked")):
+                                seen_map["liked_ids"].add(str(vid))
+                                continue
+                            did_work = True
+                            done_ls += 1
+                            status = _perform(
+                                "like_short",
+                                "J'aime short",
+                                vid,
+                                "liked_ids",
+                                lambda vid=vid: api.like_short(vid),
+                                count_as_like=True,
+                            )
+                            if status in ("abort", "retry_later"):
+                                break
 
-                    # 2) +5★ Abonnement utilisateur (vérification stricte GET /api/follow/status)
+                    # 2) PRIORITÉ ABSOLUE : +1★ J'aime vidéos longues
+                    if "like_long" in enabled and not _is_in_cooldown("like_long") and not stop_ev.is_set():
+                        done_ll = 0
+                        for v in longs:
+                            if done_ll >= 20 or _is_in_cooldown("like_long") or stop_ev.is_set():
+                                break
+                            vid = _item_id(v)
+                            if vid is None or str(vid) in seen_map["liked_long_ids"]:
+                                continue
+                            if bool(v.get("isLiked") or v.get("liked")):
+                                seen_map["liked_long_ids"].add(str(vid))
+                                continue
+                            did_work = True
+                            done_ll += 1
+                            status = _perform(
+                                "like_long",
+                                "J'aime vidéo longue",
+                                vid,
+                                "liked_long_ids",
+                                lambda vid=vid: api.like_longvideo(vid),
+                                count_as_like=True,
+                            )
+                            if status in ("abort", "retry_later"):
+                                break
+
+                    # 3) +1★ Réactions sur posts
+                    if "react" in enabled and not _is_in_cooldown("react") and not stop_ev.is_set():
+                        done_r = 0
+                        for p in posts:
+                            if done_r >= 20 or _is_in_cooldown("react") or stop_ev.is_set():
+                                break
+                            pid = _item_id(p)
+                            owner = p.get("userId") or p.get("authorId")
+                            if pid is None or (owner is not None and str(owner) == str(cfg.get("userId"))):
+                                continue
+                            if str(pid) in seen_map["reacted_post_ids"]:
+                                continue
+                            if api.has_user_reacted_post(p):
+                                seen_map["reacted_post_ids"].add(str(pid))
+                                continue
+                            did_work = True
+                            done_r += 1
+                            emoji = random.choice(POST_REACTIONS)
+                            status = _perform(
+                                "react",
+                                "Réaction post",
+                                pid,
+                                "reacted_post_ids",
+                                lambda pid=pid, emoji=emoji: api.react_post(pid, emoji=emoji),
+                            )
+                            if status in ("abort", "retry_later"):
+                                break
+
+                    # 4) +5★ Abonnement chaîne
+                    if "follow_channel" in enabled and not _is_in_cooldown("follow_channel") and not stop_ev.is_set():
+                        done_ch = 0
+                        for ch in channels:
+                            if done_ch >= 15 or _is_in_cooldown("follow_channel") or stop_ev.is_set():
+                                break
+                            cid = _item_id(ch)
+                            owner = ch.get("userId") or ch.get("ownerId") or ch.get("creatorId")
+                            if cid is None or (owner is not None and str(owner) == str(cfg.get("userId"))):
+                                continue
+                            if str(cid) in seen_map["followed_channel_ids"]:
+                                continue
+                            if bool(ch.get("isFollowing") or ch.get("following") or ch.get("isSubscribed") or ch.get("subscribed") or ch.get("isFollowed")):
+                                seen_map["followed_channel_ids"].add(str(cid))
+                                continue
+                            did_work = True
+                            done_ch += 1
+                            status = _perform(
+                                "follow_channel",
+                                "Abonnement chaîne",
+                                cid,
+                                "followed_channel_ids",
+                                lambda cid=cid: api.follow_channel(cid, follow=True),
+                            )
+                            if status in ("abort", "retry_later"):
+                                break
+
+                    # 5) +5★ Abonnement utilisateur (vérification stricte GET /api/follow/status)
                     if "follow_user" in enabled and not _is_in_cooldown("follow_user") and not stop_ev.is_set():
                         candidate_uids: List[Any] = []
                         seen_cand = set()
@@ -533,7 +620,7 @@ class AFreeWorkerManager:
                             if status in ("abort", "retry_later"):
                                 break
 
-                    # 3) +5★ Commentaires (vérification stricte GET /comments avant envoi)
+                    # 6) +5★ Commentaires (vérification stricte GET /comments avant envoi)
                     if "comment" in enabled and not _is_in_cooldown("comment") and not stop_ev.is_set():
                         comment_targets = [(v, False) for v in shorts] + [(v, True) for v in longs]
                         done_c = 0
@@ -568,102 +655,23 @@ class AFreeWorkerManager:
                             if status in ("abort", "retry_later"):
                                 break
 
-                    # 4) +1★ J'aime vidéos courtes
-                    if "like_short" in enabled and not _is_in_cooldown("like_short") and not stop_ev.is_set():
-                        done_ls = 0
-                        for v in shorts:
-                            if done_ls >= 25 or _is_in_cooldown("like_short") or stop_ev.is_set():
-                                break
-                            vid = _item_id(v)
-                            if vid is None or str(vid) in seen_map["liked_ids"]:
-                                continue
-                            if bool(v.get("isLiked") or v.get("liked")):
-                                seen_map["liked_ids"].add(str(vid))
-                                continue
-                            did_work = True
-                            done_ls += 1
-                            status = _perform(
-                                "like_short",
-                                "J'aime short",
-                                vid,
-                                "liked_ids",
-                                lambda vid=vid: api.like_short(vid),
-                                count_as_like=True,
-                            )
-                            if status in ("abort", "retry_later"):
-                                break
-
-                    # 5) +1★ J'aime vidéos longues
-                    if "like_long" in enabled and not _is_in_cooldown("like_long") and not stop_ev.is_set():
-                        done_ll = 0
-                        for v in longs:
-                            if done_ll >= 15 or _is_in_cooldown("like_long") or stop_ev.is_set():
-                                break
-                            vid = _item_id(v)
-                            if vid is None or str(vid) in seen_map["liked_long_ids"]:
-                                continue
-                            if bool(v.get("isLiked") or v.get("liked")):
-                                seen_map["liked_long_ids"].add(str(vid))
-                                continue
-                            did_work = True
-                            done_ll += 1
-                            status = _perform(
-                                "like_long",
-                                "J'aime vidéo longue",
-                                vid,
-                                "liked_long_ids",
-                                lambda vid=vid: api.like_longvideo(vid),
-                                count_as_like=True,
-                            )
-                            if status in ("abort", "retry_later"):
-                                break
-
-                    # 6) +1★ Réactions sur posts (vérification stricte reactions)
-                    if "react" in enabled and not _is_in_cooldown("react") and not stop_ev.is_set():
-                        done_r = 0
-                        for p in posts:
-                            if done_r >= 15 or _is_in_cooldown("react") or stop_ev.is_set():
-                                break
-                            pid = _item_id(p)
-                            owner = p.get("userId") or p.get("authorId")
-                            if pid is None or (owner is not None and str(owner) == str(cfg.get("userId"))):
-                                continue
-                            if str(pid) in seen_map["reacted_post_ids"]:
-                                continue
-                            if api.has_user_reacted_post(p):
-                                seen_map["reacted_post_ids"].add(str(pid))
-                                continue
-                            did_work = True
-                            done_r += 1
-                            emoji = random.choice(POST_REACTIONS)
-                            status = _perform(
-                                "react",
-                                "Réaction post",
-                                pid,
-                                "reacted_post_ids",
-                                lambda pid=pid, emoji=emoji: api.react_post(pid, emoji=emoji),
-                            )
-                            if status in ("abort", "retry_later"):
-                                break
-
                     if did_work:
                         empty_page_streak = 0
                     elif not stop_ev.is_set():
                         empty_page_streak = locals().get("empty_page_streak", 0) + 1
-                        feed_cache.pop("posts", None)
-                        feed_cache.pop("channels", None)
                         active_methods = [m for m in enabled if not _is_in_cooldown(m)]
                         if not active_methods:
                             soonest = min((max(1.0, cooldown_until.get(m, 0.0) - time.time()) for m in enabled), default=15.0)
                             wait_s = min(30.0, max(4.0, soonest))
                             _log(f"Toutes les méthodes sont en pause (cooldown) — reprise dans {wait_s:.0f}s...")
+                        elif empty_page_streak % 2 == 0:
+                            wait_s = 0.3
+                            _log(
+                                f"Chasse profonde (shorts={deep_offsets['shorts']}/1500, longs={deep_offsets['longs']}/1500)..."
+                            )
                         else:
-                            if empty_page_streak % 3 == 0:
-                                wait_s = 0.8
-                                _log("Balayage rapide page 1 — retour immédiat aux nouveautés...")
-                            else:
-                                wait_s = 1.5
-                                _log(f"Veille temps réel page 0 (nouveautés du jour · pause {wait_s:.1f}s)...")
+                            wait_s = 0.8
+                            _log(f"Veille temps réel Page 0 (nouveautés · pause {wait_s:.1f}s)...")
                         if stop_ev.wait(wait_s):
                             break
             except Exception as exc:
