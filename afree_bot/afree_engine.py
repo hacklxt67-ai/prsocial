@@ -6,7 +6,8 @@ import random
 import threading
 import time
 from collections import deque
-from typing import Any, Dict, List, Optional
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import requests
 
@@ -116,7 +117,7 @@ def _item_id(item: Dict[str, Any]) -> Any:
 SPEED_PRESETS: Dict[str, tuple] = {
     "normal": (2.2, 3.8),
     "rapide": (1.2, 2.2),
-    "turbo": (0.55, 1.0),
+    "turbo": (0.25, 0.45),
 }
 
 
@@ -364,15 +365,12 @@ class AFreeWorkerManager:
                         need_shorts = any(not _is_in_cooldown(m) for m in (enabled & {"like_short", "comment", "follow_user"}))
                         need_longs = any(not _is_in_cooldown(m) for m in (enabled & {"like_long", "comment", "follow_user"}))
                         need_posts = any(not _is_in_cooldown(m) for m in (enabled & {"react", "follow_user"}))
-                        MAX_SHORT_OFFSET = 500
-                        MAX_LONG_OFFSET = 400
-                        MAX_FEED_OFFSET = 300
-                        # Toujours re-scanner start=0 régulièrement pour capter immédiatement les nouvelles tâches
-                        if empty_page_streak > 0 and empty_page_streak % 4 == 0:
-                            offsets["shorts"] = 0
-                            offsets["longs"] = 0
-                            offsets["posts"] = 0
-                            offsets["channels"] = 0
+                        # Priorité absolue aux tâches les plus récentes du jour (page 0) :
+                        # 2 cycles sur page 0, puis 1 balayage rapide page 1 (25/20/50), puis retour immédiat page 0.
+                        scan_page1 = (empty_page_streak > 0 and empty_page_streak % 3 == 0)
+                        short_start = 25 if scan_page1 else 0
+                        long_start = 20 if scan_page1 else 0
+                        post_start = 50 if scan_page1 else 0
                         only_like_shorts = (
                             "like_short" in enabled
                             and not _is_in_cooldown("like_short")
@@ -385,63 +383,67 @@ class AFreeWorkerManager:
                             and _is_in_cooldown("comment")
                             and _is_in_cooldown("follow_user")
                         )
-                        if need_shorts:
-                            if offsets["shorts"] >= MAX_SHORT_OFFSET:
-                                offsets["shorts"] = 0
-                            st_v, shorts = api.get_newest_shorts(
-                                pages=2,
+
+                        def _fetch_shorts():
+                            return api.get_newest_shorts(
+                                pages=1,
                                 limit=25,
                                 exclude_liked=only_like_shorts,
                                 exclude_own=True,
-                                start_offset=offsets["shorts"],
+                                start_offset=short_start,
                             )
-                            if st_v in (401, 403):
-                                _log(f"Session refusée (HTTP {st_v}). Reconnectez ce compte.")
-                                break
-                            if st_v == 429:
-                                if _handle_rate_limit(None, "lecture shorts"):
-                                    break
-                                continue
-                            if not shorts:
-                                offsets["shorts"] = 0
-                            else:
-                                next_off = offsets["shorts"] + len(shorts)
-                                offsets["shorts"] = 0 if next_off >= MAX_SHORT_OFFSET else next_off
-                        if need_longs:
-                            if offsets["longs"] >= MAX_LONG_OFFSET:
-                                offsets["longs"] = 0
-                            st_l, longs = api.get_newest_longvideos(
-                                pages=2,
+
+                        def _fetch_longs():
+                            return api.get_newest_longvideos(
+                                pages=1,
                                 limit=20,
                                 exclude_liked=only_like_longs,
                                 exclude_own=True,
-                                start_offset=offsets["longs"],
+                                start_offset=long_start,
                             )
-                            if st_l == 429:
-                                if _handle_rate_limit(None, "lecture vidéos longues"):
-                                    break
-                                continue
-                            if not longs:
-                                offsets["longs"] = 0
-                            else:
-                                next_off = offsets["longs"] + len(longs)
-                                offsets["longs"] = 0 if next_off >= MAX_LONG_OFFSET else next_off
-                        if need_posts:
-                            if offsets["posts"] >= MAX_FEED_OFFSET:
-                                offsets["posts"] = 0
-                            st_p, posts = api.get_posts(start=offsets["posts"], limit=50)
-                            if st_p == 429:
-                                if _handle_rate_limit(None, "lecture posts"):
-                                    break
-                                continue
-                            elif st_p == 200:
-                                if not posts:
-                                    offsets["posts"] = 0
-                                else:
-                                    next_off = offsets["posts"] + len(posts)
-                                    offsets["posts"] = 0 if next_off >= MAX_FEED_OFFSET else next_off
-                            else:
-                                _log(f"Lecture posts impossible (HTTP {st_p}).")
+
+                        def _fetch_posts():
+                            return api.get_posts(start=post_start, limit=50)
+
+                        rate_limited = False
+                        auth_failed = False
+                        with ThreadPoolExecutor(max_workers=3) as pool:
+                            fut_s = pool.submit(_fetch_shorts) if need_shorts else None
+                            fut_l = pool.submit(_fetch_longs) if need_longs else None
+                            fut_p = pool.submit(_fetch_posts) if need_posts else None
+                            if fut_s is not None:
+                                st_v, shorts = fut_s.result()
+                                if st_v in (401, 403):
+                                    _log(f"Session refusée (HTTP {st_v}). Reconnectez ce compte.")
+                                    auth_failed = True
+                                elif st_v == 429:
+                                    if _handle_rate_limit(None, "lecture shorts"):
+                                        auth_failed = True
+                                    else:
+                                        rate_limited = True
+                                offsets["shorts"] = short_start
+                            if not auth_failed and not rate_limited and fut_l is not None:
+                                st_l, longs = fut_l.result()
+                                if st_l == 429:
+                                    if _handle_rate_limit(None, "lecture vidéos longues"):
+                                        auth_failed = True
+                                    else:
+                                        rate_limited = True
+                                offsets["longs"] = long_start
+                            if not auth_failed and not rate_limited and fut_p is not None:
+                                st_p, posts = fut_p.result()
+                                if st_p == 429:
+                                    if _handle_rate_limit(None, "lecture posts"):
+                                        auth_failed = True
+                                    else:
+                                        rate_limited = True
+                                elif st_p != 200:
+                                    _log(f"Lecture posts impossible (HTTP {st_p}).")
+                                offsets["posts"] = post_start
+                        if auth_failed:
+                            break
+                        if rate_limited:
+                            continue
                     except (requests.ConnectionError, requests.Timeout) as exc:
                         network_failures += 1
                         pause = min(60.0, 2.0 ** min(network_failures, 6))
@@ -656,17 +658,12 @@ class AFreeWorkerManager:
                             wait_s = min(30.0, max(4.0, soonest))
                             _log(f"Toutes les méthodes sont en pause (cooldown) — reprise dans {wait_s:.0f}s...")
                         else:
-                            if empty_page_streak % 4 == 0:
-                                wait_s = 4.0
-                                _log(
-                                    f"Retour page 0 (nouvelles tâches · pause {wait_s:.0f}s)..."
-                                )
+                            if empty_page_streak % 3 == 0:
+                                wait_s = 0.8
+                                _log("Balayage rapide page 1 — retour immédiat aux nouveautés...")
                             else:
-                                wait_s = 0.4
-                                _log(
-                                    f"Saut rapide page suivante "
-                                    f"(shorts={offsets['shorts']}/500, longs={offsets['longs']}/400, posts={offsets['posts']}/300)..."
-                                )
+                                wait_s = 1.5
+                                _log(f"Veille temps réel page 0 (nouveautés du jour · pause {wait_s:.1f}s)...")
                         if stop_ev.wait(wait_s):
                             break
             except Exception as exc:
