@@ -789,12 +789,13 @@ class UniversalSilentEngine:
     def check_license_heartbeat(self) -> bool:
         """
         Recheck the shared local license receipt periodically, and check its expiry on every task.
+        Allows brief transient network failures without killing an active session.
         """
         now = time.time()
         self._tasks_since_license_check += 1
         if self._license_verified and self._license_expires_at is not None and now >= self._license_expires_at:
             self._license_verified = False
-        if self._license_verified and self._tasks_since_license_check < 10 and (now - self._last_license_check_time) < 15:
+        if self._license_verified and self._tasks_since_license_check < 15 and (now - self._last_license_check_time) < 60:
             return True
 
         self._last_license_check_time = now
@@ -802,23 +803,32 @@ class UniversalSilentEngine:
 
         try:
             saved_key = self.lic_mgr.get_saved_key()
-            # En Android, les appareils préapprouvés par HWID n'ont pas besoin
-            # d'enregistrer une clé dans license.json. Utiliser le même validateur
-            # que la route /api/workers/start; il sait vérifier clé OU autorisation HWID.
-            ok, msg, info = self.lic_mgr.verify_key_with_cache(saved_key, cache_seconds=10)
+            ok, msg, info = self.lic_mgr.verify_key_with_cache(saved_key, cache_seconds=60)
         except Exception as exc:
             UI.step(f"Erreur de vérification de licence : {exc}", "error")
             self._license_verified = False
             self.stop_requested = True
             return False
 
+        info = info if isinstance(info, dict) else {}
+        status = str(info.get("status") or "").upper()
         if not ok:
+            if (
+                status in {"SERVER_UNREACHABLE", "TIMEOUT", "NETWORK_ERROR"}
+                and self._license_verified
+                and (self._license_expires_at is None or now < self._license_expires_at)
+            ):
+                fails = int(getattr(self, "_license_transient_failures", 0)) + 1
+                self._license_transient_failures = fails
+                if fails < 4:
+                    UI.step(f"Serveur de licences momentanément injoignable ({fails}/4) — session maintenue.", "warning")
+                    return True
             UI.step(f"Licence non valide, expirée ou appareil non autorisé : {msg}", "error")
             self._license_verified = False
             self.stop_requested = True
             return False
 
-        info = info if isinstance(info, dict) else {}
+        self._license_transient_failures = 0
         expiry_ts = self.lic_mgr._license_expiry_timestamp(info.get("expires_at"))
         if expiry_ts is None and info.get("expires_epoch") is not None:
             try:

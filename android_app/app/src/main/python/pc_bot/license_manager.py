@@ -45,6 +45,28 @@ DEVICE_ID_FILE = os.environ.get("PR_DEVICE_ID_PATH") or os.path.join(DATA_DIR, "
 REVOKED_KEYS_FILE = os.path.join(DATA_DIR, ".revoked_keys.json")
 
 DEFAULT_SERVER_URL = "https://prsocial-admin-portal.netlify.app"
+ONLINE_REGISTRY_URL = "https://raw.githubusercontent.com/Baggio67/media.sc/main/.lic_registry.json"
+_MASTER_SIGNING_KEY = b"PR_SOCIAL_ADMIN_MASTER_SECRET_KEY_2026_BAGIO67"
+_TRANSIENT_HTTP_STATUSES = {429, 500, 502, 503, 504}
+
+
+def _post_json_with_retry(url: str, payload: Dict[str, Any], timeout: float = 8.0, attempts: int = 3):
+    import requests
+    last_exc = None
+    last_resp = None
+    for idx in range(max(1, attempts)):
+        try:
+            resp = requests.post(url, json=payload, timeout=timeout)
+            last_resp = resp
+            if resp.status_code not in _TRANSIENT_HTTP_STATUSES or idx == attempts - 1:
+                return resp
+        except Exception as exc:
+            last_exc = exc
+        if idx < attempts - 1:
+            time.sleep(0.6 * (idx + 1))
+    if last_resp is not None:
+        return last_resp
+    raise last_exc if last_exc is not None else RuntimeError("Network error")
 
 
 def _is_local_server_url(url: str) -> bool:
@@ -340,6 +362,77 @@ class UniversalLicenseManager:
         except Exception:
             pass
 
+    def _verify_in_registry(self, key: str) -> Optional[Tuple[bool, str, Dict[str, Any]]]:
+        """Fallback lookup against the signed .lic_registry.json (online then local)."""
+        import base64
+        import hmac
+        import requests
+
+        reg_data = None
+        try:
+            r_reg = requests.get(
+                f"{ONLINE_REGISTRY_URL}?t={int(time.time())}",
+                timeout=4.0,
+                headers={"Cache-Control": "no-cache", "Pragma": "no-cache"},
+            )
+            if r_reg.status_code == 200:
+                reg_data = r_reg.json()
+        except Exception:
+            reg_data = None
+
+        if not isinstance(reg_data, dict):
+            curr_dir = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else os.getcwd()
+            for cand in (
+                os.path.join(DATA_DIR, ".lic_registry.json"),
+                os.path.join(curr_dir, ".lic_registry.json"),
+                os.path.join(os.path.dirname(curr_dir), ".lic_registry.json"),
+                os.path.join(os.getcwd(), ".lic_registry.json"),
+            ):
+                if os.path.exists(cand):
+                    try:
+                        with open(cand, "r", encoding="utf-8") as rf:
+                            reg_data = json.load(rf)
+                            break
+                    except Exception:
+                        pass
+
+        if not isinstance(reg_data, dict):
+            return None
+
+        vault_str = str(reg_data.get("vault", "") or "")
+        if vault_str:
+            expected_sig = hashlib.sha256(_MASTER_SIGNING_KEY + vault_str.encode("ascii")).hexdigest()[:16]
+            if not hmac.compare_digest(str(reg_data.get("sig", "")), expected_sig):
+                return None
+            try:
+                enc_bytes = base64.b64decode(vault_str.encode("ascii"))
+                keystream = hashlib.sha256(_MASTER_SIGNING_KEY + b"_REG_CIPHER_2026").digest()
+                dec = bytearray(len(enc_bytes))
+                for i, b in enumerate(enc_bytes):
+                    dec[i] = b ^ keystream[i % 32] ^ ((i * 41) & 0xFF)
+                inner = json.loads(dec.decode("utf-8"))
+                active_list = set(inner.get("act", []))
+                revoked_list = set(inner.get("rev", []))
+            except Exception:
+                return None
+        else:
+            active_list = set(reg_data.get("active_keys", []))
+            revoked_list = set(reg_data.get("revoked_keys", []))
+
+        key_hash = hashlib.sha256(_MASTER_SIGNING_KEY + b"::SALT_KEY::" + key.encode("utf-8")).hexdigest()
+        if key_hash in revoked_list or key in revoked_list:
+            self.clear_saved_key()
+            self.blacklist_key(key)
+            return False, "Cette licence a été révoquée par l'administrateur.", {"status": "REVOKED"}
+        if key_hash in active_list or key in active_list:
+            self.unblacklist_key(key)
+            return True, "Licence active et certifiée par le registre officiel.", {
+                "status": "ACTIVE",
+                "license_key": key,
+                "device_id": self.device_id,
+            }
+        return None
+
     def verify_key(self, key: str) -> Tuple[bool, str, Dict[str, Any]]:
         """Ask the HTTPS licensing service to validate a key for this device."""
         normalized = (key or "").strip().upper()
@@ -348,16 +441,22 @@ class UniversalLicenseManager:
         if not self.server_url.lower().startswith("https://") and not _is_local_server_url(self.server_url):
             return False, "L’URL du serveur de licences doit utiliser HTTPS.", {"status": "CONFIGURATION_ERROR"}
 
-        import requests
         try:
-            response = requests.post(
+            response = _post_json_with_retry(
                 f"{self.server_url}/api/v1/license/verify",
-                json={"license_key": normalized, "device_id": self.device_id},
-                timeout=6.0,
+                {"license_key": normalized, "device_id": self.device_id},
+                timeout=8.0,
+                attempts=3,
             )
             if response.status_code == 404:
+                reg_res = self._verify_in_registry(normalized)
+                if reg_res is not None:
+                    return reg_res
                 return False, "Aucune licence enregistrée sur cet appareil.", {"status": "MISSING"}
             if response.status_code != 200:
+                reg_res = self._verify_in_registry(normalized)
+                if reg_res is not None:
+                    return reg_res
                 return False, "Le serveur de licences est indisponible.", {"status": "SERVER_UNREACHABLE"}
             data = response.json()
             if not isinstance(data, dict):
@@ -369,12 +468,40 @@ class UniversalLicenseManager:
             if valid:
                 self.unblacklist_key(normalized)
                 return True, message, info
-            status = str(info.get("status") or "INVALID")
-            if status in {"REVOKED", "NOT_FOUND", "EXPIRED", "DEVICE_MISMATCH", "DELETED"}:
+            status = str(info.get("status") or "INVALID").upper()
+            if status == "UNUSED":
+                try:
+                    act_resp = _post_json_with_retry(
+                        f"{self.server_url}/api/v1/license/activate",
+                        {
+                            "license_key": normalized,
+                            "device_id": self.device_id,
+                            "device_info": f"{sys.platform} - {socket.gethostname()}",
+                        },
+                        timeout=8.0,
+                        attempts=2,
+                    )
+                    if act_resp.status_code == 200:
+                        act_data = act_resp.json()
+                        if isinstance(act_data, dict) and act_data.get("ok"):
+                            self.unblacklist_key(normalized)
+                            return True, str(act_data.get("message") or "Licence activée."), act_data.get("info", {})
+                except Exception:
+                    pass
+            if status == "NOT_FOUND":
+                reg_res = self._verify_in_registry(normalized)
+                if reg_res is not None:
+                    return reg_res
+                self.clear_saved_key()
+                return False, message, info
+            if status in {"REVOKED", "EXPIRED", "DEVICE_MISMATCH", "DELETED"}:
                 self.clear_saved_key()
                 self.blacklist_key(normalized)
             return False, message, info
         except Exception:
+            reg_res = self._verify_in_registry(normalized)
+            if reg_res is not None:
+                return reg_res
             return False, "Impossible de joindre le serveur de licences. Verifiez la connexion Internet.", {"status": "SERVER_UNREACHABLE"}
 
     def activate_key(self, key: str, contact: str = "") -> Tuple[bool, str, Dict[str, Any]]:
@@ -392,17 +519,17 @@ class UniversalLicenseManager:
 
         if not self.server_url.lower().startswith("https://") and not _is_local_server_url(self.server_url):
             return False, "L’URL du serveur de licences doit utiliser HTTPS.", {"status": "CONFIGURATION_ERROR"}
-        import requests
         try:
-            response = requests.post(
+            response = _post_json_with_retry(
                 f"{self.server_url}/api/v1/license/activate",
-                json={
+                {
                     "license_key": key,
                     "device_id": self.device_id,
                     "device_info": f"{sys.platform} - {socket.gethostname()}",
                     "contact": contact,
                 },
-                timeout=6.0,
+                timeout=8.0,
+                attempts=3,
             )
             if response.status_code != 200:
                 return False, "Le serveur d’activation est indisponible.", {"status": "SERVER_UNREACHABLE"}
