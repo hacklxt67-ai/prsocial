@@ -233,20 +233,73 @@ class UniversalLicenseManager:
         except Exception:
             return False, "Impossible de joindre le serveur de licences. Vérifiez la connexion Internet.", {"status": "SERVER_UNREACHABLE"}
 
-    def verify_key_with_cache(self, key: str, cache_seconds: float = 120.0) -> Tuple[bool, str, Dict[str, Any]]:
-        """Verify against the licensing server; never trust an unsigned local cache."""
+    def _verify_hardware_key_offline(self, key: str) -> Optional[Tuple[bool, str, Dict[str, Any]]]:
+        """Fallback cryptographic validation for signed PR-KEY / PR-KEY2 keys when network is down."""
         normalized = (key or "").strip().upper()
+        if not normalized.startswith(("PR-KEY-", "PR-KEY2-")):
+            return None
+        if self.is_key_blacklisted(normalized):
+            return False, "Cette licence a été révoquée par l'administrateur.", {"status": "REVOKED"}
+        try:
+            try:
+                from termux_bot.license_key_format import parse_hardware_license_key
+            except ImportError:
+                try:
+                    from license_key_format import parse_hardware_license_key
+                except ImportError:
+                    return None
+            hardware_data = parse_hardware_license_key(normalized, _MASTER_SIGNING_KEY)
+        except ValueError as exc:
+            return False, str(exc), {"status": "INVALID_SIGNATURE"}
+        except Exception:
+            return None
+
+        k_dev = str(hardware_data.get("device_code") or "").upper()
+        exp_date_obj = hardware_data.get("expires_at")
+        if not exp_date_obj:
+            return None
+        if k_dev != self.dev_short.upper():
+            return False, f"Cette licence est verrouillée sur un autre appareil ({k_dev} != {self.dev_short}).", {
+                "status": "DEVICE_MISMATCH",
+                "expected_device": self.dev_short,
+                "key_device": k_dev,
+            }
+        now = datetime.now()
+        if now > exp_date_obj:
+            return False, f"Cette licence a expiré le {exp_date_obj.strftime('%d/%m/%Y')}.", {
+                "status": "EXPIRED",
+                "expires_at": exp_date_obj.strftime("%Y-%m-%d %H:%M:%S"),
+            }
+        days_left = max(0, (exp_date_obj - now).days)
+        return True, "Licence active (validation matérielle temporaire — connexion instable).", {
+            "status": "ACTIVE",
+            "license_key": normalized,
+            "device_id": self.device_id,
+            "expires_at": exp_date_obj.strftime("%d/%m/%Y"),
+            "days_left": days_left,
+            "offline_grace": True,
+        }
+
+    def verify_key_with_cache(self, key: str, cache_seconds: float = 120.0) -> Tuple[bool, str, Dict[str, Any]]:
+        """Verify against the licensing server; avoid redundant /device/verify roundtrips when a key is saved."""
+        normalized = (key or "").strip().upper()
+        if normalized:
+            valid, message, info = self.verify_key(normalized)
+            info = info if isinstance(info, dict) else {}
+            if valid:
+                return True, message, info
+            status = str(info.get("status") or "").upper()
+            if status in {"REVOKED", "EXPIRED", "DEVICE_MISMATCH", "DELETED", "INVALID_SIGNATURE"}:
+                return False, message, info
+            # Fallback to device entitlement only if the key itself wasn't found/reachable
+            device_valid, device_message, device_info = self.verify_device_entitlement_with_cache(cache_seconds)
+            if device_valid:
+                return True, device_message, device_info
+            return False, message, info
         device_valid, device_message, device_info = self.verify_device_entitlement_with_cache(cache_seconds)
         if device_valid:
             return True, device_message, device_info
-        if not normalized:
-            return False, device_message or "Aucune licence enregistrée sur cet appareil.", device_info
-        valid, message, info = self.verify_key(normalized)
-        info = info if isinstance(info, dict) else {}
-        status = str(info.get("status") or ("ACTIVE" if valid else "INVALID"))
-        if valid:
-            return True, message, info
-        return False, message, info
+        return False, device_message or "Aucune licence enregistrée sur cet appareil.", device_info
 
     @staticmethod
     def _license_expiry_timestamp(value):
@@ -457,6 +510,9 @@ class UniversalLicenseManager:
                 reg_res = self._verify_in_registry(normalized)
                 if reg_res is not None:
                     return reg_res
+                hw_res = self._verify_hardware_key_offline(normalized)
+                if hw_res is not None and hw_res[0]:
+                    return hw_res
                 return False, "Le serveur de licences est indisponible.", {"status": "SERVER_UNREACHABLE"}
             data = response.json()
             if not isinstance(data, dict):
@@ -502,6 +558,9 @@ class UniversalLicenseManager:
             reg_res = self._verify_in_registry(normalized)
             if reg_res is not None:
                 return reg_res
+            hw_res = self._verify_hardware_key_offline(normalized)
+            if hw_res is not None:
+                return hw_res
             return False, "Impossible de joindre le serveur de licences. Verifiez la connexion Internet.", {"status": "SERVER_UNREACHABLE"}
 
     def activate_key(self, key: str, contact: str = "") -> Tuple[bool, str, Dict[str, Any]]:
@@ -548,15 +607,6 @@ class UniversalLicenseManager:
         Vérifie la licence avant tout accès au bot.
         Si la licence est manquante ou invalide, affiche l'écran de Login / Activation.
         """
-        device_ok, _device_message, device_info = self.verify_device_entitlement_with_cache()
-        if device_ok:
-            expires = device_info.get("expires_at") or "Illimité"
-            days = device_info.get("days_left")
-            suffix = f"({days} jours restants)" if days is not None else ""
-            print(f"  {GREEN}{BOLD}✓ LICENCE HWID VALIDÉE{RESET} : {WHITE}{self.device_id}{RESET} · Expire : {YELLOW}{expires} {suffix}{RESET}")
-            time.sleep(0.6)
-            return True
-
         saved_key = self.get_saved_key()
         if saved_key:
             ok, msg, info = self.verify_key(saved_key)
@@ -567,6 +617,15 @@ class UniversalLicenseManager:
                 print(f"  {GREEN}{BOLD}✓ LICENCE VÉRIFIÉE{RESET} : {WHITE}Appareil {BOLD}{self.device_id}{RESET} · Expire : {YELLOW}{exp} {days_txt}{RESET}")
                 time.sleep(0.8)
                 return True
+
+        device_ok, _device_message, device_info = self.verify_device_entitlement_with_cache()
+        if device_ok:
+            expires = device_info.get("expires_at") or "Illimité"
+            days = device_info.get("days_left")
+            suffix = f"({days} jours restants)" if days is not None else ""
+            print(f"  {GREEN}{BOLD}✓ LICENCE HWID VALIDÉE{RESET} : {WHITE}{self.device_id}{RESET} · Expire : {YELLOW}{expires} {suffix}{RESET}")
+            time.sleep(0.6)
+            return True
 
         # Mode non-interactif (application Web / .exe / worker en arrière-plan) :
         # ne jamais bloquer ou planter sur input() sans terminal actif.
