@@ -1496,11 +1496,25 @@ class UniversalSilentEngine:
                                any(k in err_msg.lower() for k in ["все места", "places", "not found", "inactive", "уже выполн"]))
 
                     if start_st in (401, 403):
-                        UI.step(f"🚨 Accès refusé par PR.Social sur /start (HTTP {start_st}). Arrêt de protection du compte.", "error")
-                        if self.profile_name and set_account_runtime_status is not None:
-                            set_account_runtime_status(self.profile_name, "auth_error", f"HTTP {start_st} sur /start")
-                        self.stop_requested = True
-                        break
+                        me_st, me_chk = self.pr_api.get_me()
+                        if me_st in (401, 403) or not (isinstance(me_chk, dict) and me_chk.get("user")):
+                            UI.step(f"🚨 Accès refusé par PR.Social sur /start (HTTP {start_st}) — session expirée. Arrêt de protection du compte.", "error")
+                            if self.profile_name and set_account_runtime_status is not None:
+                                set_account_runtime_status(self.profile_name, "auth_error", f"HTTP {start_st} sur /start")
+                            self.stop_requested = True
+                            break
+                        start_500_streak = 0
+                        self.failed_tasks[task_id] = time.time() + 300
+                        if not hasattr(self, "_plat_403_streak"):
+                            self._plat_403_streak = {}
+                        self._plat_403_streak[plat] = self._plat_403_streak.get(plat, 0) + 1
+                        if self._plat_403_streak[plat] >= 3:
+                            action_cooldowns[(plat, action.lower())] = time.time() + 180
+                            UI.step(f"🛡️ Refus HTTP {start_st} répétés sur [{plat.upper()}/{action}] (session valide) : pause de 180s sur cette action.", "warning")
+                            self._plat_403_streak[plat] = 0
+                        else:
+                            UI.step(f"⚠️ Tâche #{task_id} [{plat.upper()}] refusée sur /start (HTTP {start_st}, session valide) : tâche ignorée ({err_msg}).", "warning")
+                        continue
                     elif is_busy:
                         start_500_streak = 0
                         self.failed_tasks[task_id] = time.time() + 30
