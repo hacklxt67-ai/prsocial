@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import json
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional, Tuple
 import requests
 
@@ -122,6 +123,7 @@ class AFreeAPI:
     """Thread-isolated AFree client with bearer token and optional proxy."""
 
     def __init__(self, token: str = "", user_id: Any = None, proxy: str = ""):
+        self._posts_route_supported: Optional[bool] = None
         self.session = requests.Session()
         try:
             from requests.adapters import HTTPAdapter
@@ -505,18 +507,64 @@ class AFreeAPI:
         )
         return _parse_json_response(resp)
 
-    def get_posts(self, start: int = 0, limit: int = 20, timeout: float = 20.0) -> Tuple[int, List[Dict[str, Any]]]:
-        """Fetch feed posts for +1 star reactions."""
-        params: Dict[str, Any] = {"start": int(start), "limit": int(limit)}
+    def get_channel_posts(self, channel_id: Any, timeout: float = 15.0) -> Tuple[int, List[Dict[str, Any]]]:
+        """Fetch posts/messages inside a specific AFree channel."""
+        params: Dict[str, Any] = {}
         if self.user_id is not None and str(self.user_id).strip():
             params["userId"] = self.user_id
-        resp = self.session.get(f"{BASE_URL}/api/posts", params=params, timeout=timeout)
+        resp = self.session.get(
+            f"{BASE_URL}/api/channels/{channel_id}/messages",
+            params=params,
+            timeout=timeout,
+        )
         st, data = _parse_json_response(resp)
         if st != 200:
             return st, []
-        items = _extract_list(data, "posts")
+        items = _extract_list(data, "posts", "messages")
         items.sort(key=_video_sort_key, reverse=True)
         return st, items
+
+    def get_posts(self, start: int = 0, limit: int = 20, timeout: float = 20.0) -> Tuple[int, List[Dict[str, Any]]]:
+        """Fetch feed posts for +1 star reactions; falls back to channel messages if /api/posts returns 404."""
+        if self._posts_route_supported is not False:
+            params: Dict[str, Any] = {"start": int(start), "limit": int(limit)}
+            if self.user_id is not None and str(self.user_id).strip():
+                params["userId"] = self.user_id
+            resp = self.session.get(f"{BASE_URL}/api/posts", params=params, timeout=timeout)
+            st, data = _parse_json_response(resp)
+            if st == 200:
+                self._posts_route_supported = True
+                items = _extract_list(data, "posts")
+                items.sort(key=_video_sort_key, reverse=True)
+                return st, items
+            if st not in (404, 410):
+                return st, []
+            self._posts_route_supported = False
+
+        # Route /api/posts absente (404) : récupérer les posts depuis /api/channels/{id}/messages
+        st_ch, channels = self.get_channels(start=start, limit=min(10, max(1, int(limit))))
+        if st_ch != 200:
+            return st_ch, []
+        if not channels:
+            return 200, []
+        collected: List[Dict[str, Any]] = []
+        seen_ids = set()
+        target_cids = [ch.get("id") if ch.get("id") is not None else ch.get("_id") for ch in channels[:5]]
+        target_cids = [cid for cid in target_cids if cid is not None]
+        if not target_cids:
+            return 200, []
+        with ThreadPoolExecutor(max_workers=min(5, len(target_cids))) as pool:
+            for st_m, msgs in pool.map(lambda cid: self.get_channel_posts(cid, timeout=timeout), target_cids):
+                if st_m != 200:
+                    continue
+                for m in msgs:
+                    pid = m.get("id") if m.get("id") is not None else m.get("_id")
+                    if pid is None or str(pid) in seen_ids:
+                        continue
+                    seen_ids.add(str(pid))
+                    collected.append(m)
+        collected.sort(key=_video_sort_key, reverse=True)
+        return 200, collected
 
     def has_user_reacted_post(self, post: Dict[str, Any]) -> bool:
         """Return True if current user already reacted to this post."""

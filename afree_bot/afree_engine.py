@@ -450,6 +450,9 @@ class AFreeWorkerManager:
                                         auth_failed = True
                                     else:
                                         rate_limited = True
+                                elif st_p == 404 or st_p == 410:
+                                    cooldown_until["react"] = time.time() + 300.0
+                                    _log(f"Posts AFree indisponibles (HTTP {st_p}) — Réaction post en pause 5 min.")
                                 elif st_p != 200:
                                     _log(f"Lecture posts impossible (HTTP {st_p}).")
                                 offsets["posts"] = post_start
@@ -460,6 +463,9 @@ class AFreeWorkerManager:
                                 if st_ch == 429:
                                     if _handle_rate_limit("follow_channel", "lecture chaînes"):
                                         auth_failed = True
+                                elif st_ch in (404, 410):
+                                    cooldown_until["follow_channel"] = time.time() + 300.0
+                                    _log(f"Chaînes AFree indisponibles (HTTP {st_ch}) — Abo chaîne en pause 5 min.")
                                 offsets["channels"] = chan_start
                                 if use_deep:
                                     deep_offsets["channels"] = 50 if (not channels or deep_offsets["channels"] + 50 >= 1500) else deep_offsets["channels"] + 50
@@ -666,12 +672,14 @@ class AFreeWorkerManager:
                             _log(f"Toutes les méthodes sont en pause (cooldown) — reprise dans {wait_s:.0f}s...")
                         elif empty_page_streak % 2 == 0:
                             wait_s = 0.3
-                            _log(
-                                f"Chasse profonde (shorts={deep_offsets['shorts']}/1500, longs={deep_offsets['longs']}/1500)..."
-                            )
+                            if empty_page_streak % 10 == 0:
+                                _log(
+                                    f"Chasse profonde (shorts={deep_offsets['shorts']}/1500, longs={deep_offsets['longs']}/1500)..."
+                                )
                         else:
                             wait_s = 0.8
-                            _log(f"Veille temps réel Page 0 (nouveautés · pause {wait_s:.1f}s)...")
+                            if empty_page_streak == 1 or empty_page_streak % 10 == 1:
+                                _log(f"Veille temps réel Page 0 (nouveautés · pause {wait_s:.1f}s)...")
                         if stop_ev.wait(wait_s):
                             break
             except Exception as exc:
