@@ -325,8 +325,8 @@ class AFreeWorkerManager:
                                 self.workers[name]["stars"] = after_stars
                         cfg["last_stars"] = after_stars
                         _log(
-                            f"{label} #{target_id} (+{real_gain} ★ réels) · "
-                            f"Solde : {after_stars:.0f} ★ · Session : {actions_done} (+{stars_session} ★)"
+                            f"✓ {label} #{target_id} (+{real_gain} ★) | "
+                            f"Solde: {after_stars:.0f} ★ (+{stars_session})"
                         )
                     else:
                         streak = zero_streak.get(action_key, 0) + 1
@@ -353,6 +353,7 @@ class AFreeWorkerManager:
                 _log(f"Mode [{speed_key.upper()}] ({d_min:.2f}-{d_max:.2f}s) · Méthodes : {', '.join(selected_actions)}")
                 _get_live_stars(force_log=True)
                 empty_page_streak = 0
+                last_posts_fetch = 0.0
                 deep_offsets = {"shorts": 25, "longs": 20, "posts": 50, "channels": 50}
 
                 while not stop_ev.is_set():
@@ -366,7 +367,10 @@ class AFreeWorkerManager:
                         now_ts = time.time()
                         need_shorts = any(not _is_in_cooldown(m) for m in (enabled & {"like_short", "comment", "follow_user"}))
                         need_longs = any(not _is_in_cooldown(m) for m in (enabled & {"like_long", "comment", "follow_user"}))
-                        need_posts = any(not _is_in_cooldown(m) for m in (enabled & {"react", "follow_user"}))
+                        need_posts = (
+                            any(not _is_in_cooldown(m) for m in (enabled & {"react", "follow_user"}))
+                            and (now_ts - last_posts_fetch >= 20.0)
+                        )
                         need_channels = ("follow_channel" in enabled and not _is_in_cooldown("follow_channel"))
 
                         # Alternance Sniper Page 0 (nouveautés du jour) + Chasse Profonde (anciennes pages jusqu'à 1500)
@@ -379,14 +383,14 @@ class AFreeWorkerManager:
                         only_like_shorts = (
                             "like_short" in enabled
                             and not _is_in_cooldown("like_short")
-                            and _is_in_cooldown("comment")
-                            and _is_in_cooldown("follow_user")
+                            and ("comment" not in enabled or _is_in_cooldown("comment"))
+                            and ("follow_user" not in enabled or _is_in_cooldown("follow_user"))
                         )
                         only_like_longs = (
                             "like_long" in enabled
                             and not _is_in_cooldown("like_long")
-                            and _is_in_cooldown("comment")
-                            and _is_in_cooldown("follow_user")
+                            and ("comment" not in enabled or _is_in_cooldown("comment"))
+                            and ("follow_user" not in enabled or _is_in_cooldown("follow_user"))
                         )
 
                         def _fetch_shorts():
@@ -445,6 +449,7 @@ class AFreeWorkerManager:
                                     deep_offsets["longs"] = 20 if (not longs or deep_offsets["longs"] + 20 >= 1500) else deep_offsets["longs"] + 20
                             if not auth_failed and not rate_limited and fut_p is not None:
                                 st_p, posts = fut_p.result()
+                                last_posts_fetch = time.time() if not posts else 0.0
                                 if st_p == 429:
                                     if _handle_rate_limit(None, "lecture posts"):
                                         auth_failed = True
@@ -672,14 +677,14 @@ class AFreeWorkerManager:
                             _log(f"Toutes les méthodes sont en pause (cooldown) — reprise dans {wait_s:.0f}s...")
                         elif empty_page_streak % 2 == 0:
                             wait_s = 0.3
-                            if empty_page_streak % 10 == 0:
+                            if empty_page_streak % 26 == 0:
                                 _log(
                                     f"Chasse profonde (shorts={deep_offsets['shorts']}/1500, longs={deep_offsets['longs']}/1500)..."
                                 )
                         else:
                             wait_s = 0.8
-                            if empty_page_streak == 1 or empty_page_streak % 10 == 1:
-                                _log(f"Veille temps réel Page 0 (nouveautés · pause {wait_s:.1f}s)...")
+                            if empty_page_streak == 1 or empty_page_streak % 25 == 0:
+                                _log("Veille Page 0 en cours...")
                         if stop_ev.wait(wait_s):
                             break
             except Exception as exc:
