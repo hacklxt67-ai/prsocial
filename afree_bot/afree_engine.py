@@ -440,10 +440,17 @@ class AFreeWorkerManager:
                             and ("follow_user" not in enabled or _is_in_cooldown("follow_user"))
                         )
 
+                        short_pages = 4 if oldest_mode else 1
+                        short_limit = 50 if oldest_mode else 25
+                        long_pages = 4 if oldest_mode else 1
+                        long_limit = 50 if oldest_mode else 20
+                        step_s = short_pages * short_limit
+                        step_l = long_pages * long_limit
+
                         def _fetch_shorts():
                             return api.get_newest_shorts(
-                                pages=1,
-                                limit=25,
+                                pages=short_pages,
+                                limit=short_limit,
                                 exclude_liked=only_like_shorts,
                                 exclude_own=True,
                                 start_offset=short_start,
@@ -452,8 +459,8 @@ class AFreeWorkerManager:
 
                         def _fetch_longs():
                             return api.get_newest_longvideos(
-                                pages=1,
-                                limit=20,
+                                pages=long_pages,
+                                limit=long_limit,
                                 exclude_liked=only_like_longs,
                                 exclude_own=True,
                                 start_offset=long_start,
@@ -472,22 +479,28 @@ class AFreeWorkerManager:
                         base_deep_p = 0 if oldest_mode else 50
 
                         def _safe_call(fn, label_feed: str):
-                            try:
-                                return fn()
-                            except (requests.ConnectionError, requests.Timeout) as exc:
-                                _log(f"Délai réseau sur {label_feed} — ignoré pour ce cycle ({exc.__class__.__name__}).")
-                                return None
+                            for attempt in range(2):
+                                try:
+                                    return fn()
+                                except (requests.ConnectionError, requests.Timeout) as exc:
+                                    try:
+                                        api.session.close()
+                                    except Exception:
+                                        pass
+                                    if attempt == 0:
+                                        continue
+                                    _log(f"Délai réseau sur {label_feed} — ignoré pour ce cycle ({exc.__class__.__name__}).")
+                                    return None
 
                         rate_limited = False
                         auth_failed = False
                         all_timed_out = True
-                        with ThreadPoolExecutor(max_workers=2) as pool:
-                            fut_s = pool.submit(_safe_call, _fetch_shorts, "shorts") if need_shorts else None
-                            fut_l = pool.submit(_safe_call, _fetch_longs, "vidéos longues") if need_longs else None
-                            fut_p = pool.submit(_safe_call, _fetch_posts, "posts") if need_posts else None
-                            fut_ch = pool.submit(_safe_call, _fetch_channels, "chaînes") if need_channels else None
-                            if fut_s is not None:
-                                res_s = fut_s.result()
+                        if True:
+                            res_s = _safe_call(_fetch_shorts, "shorts") if need_shorts else None
+                            res_l = _safe_call(_fetch_longs, "vidéos longues") if (need_longs and not auth_failed) else None
+                            res_p = _safe_call(_fetch_posts, "posts") if (need_posts and not auth_failed) else None
+                            res_ch = _safe_call(_fetch_channels, "chaînes") if (need_channels and not auth_failed) else None
+                            if need_shorts:
                                 if res_s is not None:
                                     all_timed_out = False
                                     st_v, shorts = res_s
@@ -502,9 +515,8 @@ class AFreeWorkerManager:
                                     offsets["shorts"] = short_start
                                     if use_deep:
                                         raw_s = int(getattr(api, "last_raw_counts", {}).get("shorts", len(shorts)))
-                                        deep_offsets["shorts"] = base_deep_s if (raw_s == 0 or deep_offsets["shorts"] + 25 >= max_deep) else deep_offsets["shorts"] + 25
-                            if not auth_failed and not rate_limited and fut_l is not None:
-                                res_l = fut_l.result()
+                                        deep_offsets["shorts"] = base_deep_s if (raw_s == 0 or deep_offsets["shorts"] + step_s >= max_deep) else deep_offsets["shorts"] + step_s
+                            if not auth_failed and not rate_limited and need_longs:
                                 if res_l is not None:
                                     all_timed_out = False
                                     st_l, longs = res_l
@@ -516,9 +528,8 @@ class AFreeWorkerManager:
                                     offsets["longs"] = long_start
                                     if use_deep:
                                         raw_l = int(getattr(api, "last_raw_counts", {}).get("longs", len(longs)))
-                                        deep_offsets["longs"] = base_deep_l if (raw_l == 0 or deep_offsets["longs"] + 20 >= max_deep) else deep_offsets["longs"] + 20
-                            if not auth_failed and not rate_limited and fut_p is not None:
-                                res_p = fut_p.result()
+                                        deep_offsets["longs"] = base_deep_l if (raw_l == 0 or deep_offsets["longs"] + step_l >= max_deep) else deep_offsets["longs"] + step_l
+                            if not auth_failed and not rate_limited and need_posts:
                                 if res_p is not None:
                                     all_timed_out = False
                                     st_p, posts = res_p
@@ -536,8 +547,7 @@ class AFreeWorkerManager:
                                     offsets["posts"] = post_start
                                     if use_deep:
                                         deep_offsets["posts"] = base_deep_p if (not posts or deep_offsets["posts"] + 50 >= max_deep) else deep_offsets["posts"] + 50
-                            if not auth_failed and not rate_limited and fut_ch is not None:
-                                res_ch = fut_ch.result()
+                            if not auth_failed and not rate_limited and need_channels:
                                 if res_ch is not None:
                                     all_timed_out = False
                                     st_ch, channels = res_ch
@@ -572,8 +582,9 @@ class AFreeWorkerManager:
                     # 1) PRIORITÉ ABSOLUE : +1★ J'aime vidéos courtes
                     if "like_short" in enabled and not _is_in_cooldown("like_short") and not stop_ev.is_set():
                         done_ls = 0
+                        max_batch_ls = 200 if oldest_mode else 25
                         for v in shorts:
-                            if done_ls >= 25 or _is_in_cooldown("like_short") or stop_ev.is_set():
+                            if done_ls >= max_batch_ls or _is_in_cooldown("like_short") or stop_ev.is_set():
                                 break
                             vid = _item_id(v)
                             if vid is None or str(vid) in seen_map["liked_ids"]:
@@ -597,8 +608,9 @@ class AFreeWorkerManager:
                     # 2) PRIORITÉ ABSOLUE : +1★ J'aime vidéos longues
                     if "like_long" in enabled and not _is_in_cooldown("like_long") and not stop_ev.is_set():
                         done_ll = 0
+                        max_batch_ll = 200 if oldest_mode else 20
                         for v in longs:
-                            if done_ll >= 20 or _is_in_cooldown("like_long") or stop_ev.is_set():
+                            if done_ll >= max_batch_ll or _is_in_cooldown("like_long") or stop_ev.is_set():
                                 break
                             vid = _item_id(v)
                             if vid is None or str(vid) in seen_map["liked_long_ids"]:
