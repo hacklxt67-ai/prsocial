@@ -387,8 +387,9 @@ class AFreeAPI:
         exclude_liked: bool = True,
         exclude_own: bool = True,
         start_offset: int = 0,
+        newest_first: bool = True,
     ) -> Tuple[int, List[Dict[str, Any]]]:
-        """Fetch paginated videos, deduplicate, filter, and sort newest first."""
+        """Fetch paginated videos, deduplicate, filter, and sort newest or oldest first."""
         collected: List[Dict[str, Any]] = []
         seen_ids = set()
         last_status = 200
@@ -415,7 +416,7 @@ class AFreeAPI:
                     continue
                 collected.append(v)
 
-        collected.sort(key=_video_sort_key, reverse=True)
+        collected.sort(key=_video_sort_key, reverse=bool(newest_first))
         return last_status, collected
 
     def get_newest_shorts(
@@ -425,9 +426,12 @@ class AFreeAPI:
         exclude_liked: bool = True,
         exclude_own: bool = True,
         start_offset: int = 0,
+        newest_first: bool = True,
     ) -> Tuple[int, List[Dict[str, Any]]]:
-        """Fetch paginated short videos, deduplicate, filter, and sort newest first."""
-        return self._collect_newest_videos(self.get_videos_page, pages, limit, exclude_liked, exclude_own, start_offset)
+        """Fetch paginated short videos, deduplicate, filter, and sort newest or oldest first."""
+        return self._collect_newest_videos(
+            self.get_videos_page, pages, limit, exclude_liked, exclude_own, start_offset, newest_first=newest_first
+        )
 
     def get_newest_longvideos(
         self,
@@ -436,9 +440,12 @@ class AFreeAPI:
         exclude_liked: bool = True,
         exclude_own: bool = True,
         start_offset: int = 0,
+        newest_first: bool = True,
     ) -> Tuple[int, List[Dict[str, Any]]]:
-        """Fetch paginated long videos, deduplicate, filter, and sort newest first."""
-        return self._collect_newest_videos(self.get_longvideos_page, pages, limit, exclude_liked, exclude_own, start_offset)
+        """Fetch paginated long videos, deduplicate, filter, and sort newest or oldest first."""
+        return self._collect_newest_videos(
+            self.get_longvideos_page, pages, limit, exclude_liked, exclude_own, start_offset, newest_first=newest_first
+        )
 
     def like_short(self, video_id: Any, timeout: float = 15.0) -> Tuple[int, Dict[str, Any]]:
         """Send +1 star like on a short video."""
@@ -524,7 +531,9 @@ class AFreeAPI:
         items.sort(key=_video_sort_key, reverse=True)
         return st, items
 
-    def get_posts(self, start: int = 0, limit: int = 20, timeout: float = 20.0) -> Tuple[int, List[Dict[str, Any]]]:
+    def get_posts(
+        self, start: int = 0, limit: int = 20, timeout: float = 20.0, newest_first: bool = True
+    ) -> Tuple[int, List[Dict[str, Any]]]:
         """Fetch feed posts for +1 star reactions; falls back to channel messages if /api/posts returns 404."""
         if self._posts_route_supported is not False:
             params: Dict[str, Any] = {"start": int(start), "limit": int(limit)}
@@ -535,7 +544,7 @@ class AFreeAPI:
             if st == 200:
                 self._posts_route_supported = True
                 items = _extract_list(data, "posts")
-                items.sort(key=_video_sort_key, reverse=True)
+                items.sort(key=_video_sort_key, reverse=bool(newest_first))
                 return st, items
             if st not in (404, 410):
                 return st, []
@@ -563,7 +572,7 @@ class AFreeAPI:
                         continue
                     seen_ids.add(str(pid))
                     collected.append(m)
-        collected.sort(key=_video_sort_key, reverse=True)
+        collected.sort(key=_video_sort_key, reverse=bool(newest_first))
         return 200, collected
 
     def has_user_reacted_post(self, post: Dict[str, Any]) -> bool:

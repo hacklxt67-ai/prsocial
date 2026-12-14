@@ -155,6 +155,7 @@ class AFreeWorkerManager:
         max_likes: int = 0,
         actions: Optional[List[str]] = None,
         speed: str = "rapide",
+        sort_order: str = "newest",
     ) -> bool:
         accounts = {a["name"]: a for a in load_afree_accounts()}
         acc = accounts.get(name)
@@ -168,6 +169,7 @@ class AFreeWorkerManager:
         if not selected_actions:
             selected_actions = list(ALL_EARN_ACTIONS)
         speed_key = speed if speed in SPEED_PRESETS else "rapide"
+        oldest_mode = (str(sort_order or "newest").strip().lower() == "oldest")
 
         with self.lock:
             existing = self.workers.get(name)
@@ -350,11 +352,16 @@ class AFreeWorkerManager:
                 return "ok"
 
             try:
-                _log(f"Mode [{speed_key.upper()}] ({d_min:.2f}-{d_max:.2f}s) · Méthodes : {', '.join(selected_actions)}")
+                mode_lbl = "Plus anciennes d'abord (Janv. 2026+)" if oldest_mode else "Sniper Page 0 + Profondeur"
+                _log(f"Mode [{speed_key.upper()}] ({d_min:.2f}-{d_max:.2f}s) · Tri : {mode_lbl} · Méthodes : {', '.join(selected_actions)}")
                 _get_live_stars(force_log=True)
                 empty_page_streak = 0
                 last_posts_fetch = 0.0
-                deep_offsets = {"shorts": 25, "longs": 20, "posts": 50, "channels": 50}
+                deep_offsets = (
+                    {"shorts": 0, "longs": 0, "posts": 0, "channels": 0}
+                    if oldest_mode
+                    else {"shorts": 25, "longs": 20, "posts": 50, "channels": 50}
+                )
 
                 while not stop_ev.is_set():
                     did_work = False
@@ -373,8 +380,9 @@ class AFreeWorkerManager:
                         )
                         need_channels = ("follow_channel" in enabled and not _is_in_cooldown("follow_channel"))
 
-                        # Alternance Sniper Page 0 (nouveautés du jour) + Chasse Profonde (anciennes pages jusqu'à 1500)
-                        use_deep = (empty_page_streak > 0 and empty_page_streak % 2 == 0)
+                        # En mode "oldest", balayage continu vers l'avant (0 -> 25 -> 50 ... -> 5000) ;
+                        # en mode "newest", alternance Sniper Page 0 + Chasse Profonde.
+                        use_deep = True if oldest_mode else (empty_page_streak > 0 and empty_page_streak % 2 == 0)
                         short_start = deep_offsets["shorts"] if use_deep else 0
                         long_start = deep_offsets["longs"] if use_deep else 0
                         post_start = deep_offsets["posts"] if use_deep else 0
@@ -400,6 +408,7 @@ class AFreeWorkerManager:
                                 exclude_liked=only_like_shorts,
                                 exclude_own=True,
                                 start_offset=short_start,
+                                newest_first=not oldest_mode,
                             )
 
                         def _fetch_longs():
@@ -409,13 +418,19 @@ class AFreeWorkerManager:
                                 exclude_liked=only_like_longs,
                                 exclude_own=True,
                                 start_offset=long_start,
+                                newest_first=not oldest_mode,
                             )
 
                         def _fetch_posts():
-                            return api.get_posts(start=post_start, limit=50)
+                            return api.get_posts(start=post_start, limit=50, newest_first=not oldest_mode)
 
                         def _fetch_channels():
                             return api.get_channels(start=chan_start, limit=50)
+
+                        max_deep = 5000 if oldest_mode else 1500
+                        base_deep_s = 0 if oldest_mode else 25
+                        base_deep_l = 0 if oldest_mode else 20
+                        base_deep_p = 0 if oldest_mode else 50
 
                         def _safe_call(fn, label_feed: str):
                             try:
@@ -447,7 +462,7 @@ class AFreeWorkerManager:
                                             rate_limited = True
                                     offsets["shorts"] = short_start
                                     if use_deep:
-                                        deep_offsets["shorts"] = 25 if (not shorts or deep_offsets["shorts"] + 25 >= 1500) else deep_offsets["shorts"] + 25
+                                        deep_offsets["shorts"] = base_deep_s if (not shorts or deep_offsets["shorts"] + 25 >= max_deep) else deep_offsets["shorts"] + 25
                             if not auth_failed and not rate_limited and fut_l is not None:
                                 res_l = fut_l.result()
                                 if res_l is not None:
@@ -460,7 +475,7 @@ class AFreeWorkerManager:
                                             rate_limited = True
                                     offsets["longs"] = long_start
                                     if use_deep:
-                                        deep_offsets["longs"] = 20 if (not longs or deep_offsets["longs"] + 20 >= 1500) else deep_offsets["longs"] + 20
+                                        deep_offsets["longs"] = base_deep_l if (not longs or deep_offsets["longs"] + 20 >= max_deep) else deep_offsets["longs"] + 20
                             if not auth_failed and not rate_limited and fut_p is not None:
                                 res_p = fut_p.result()
                                 if res_p is not None:
@@ -479,7 +494,7 @@ class AFreeWorkerManager:
                                         _log(f"Lecture posts impossible (HTTP {st_p}).")
                                     offsets["posts"] = post_start
                                     if use_deep:
-                                        deep_offsets["posts"] = 50 if (not posts or deep_offsets["posts"] + 50 >= 1500) else deep_offsets["posts"] + 50
+                                        deep_offsets["posts"] = base_deep_p if (not posts or deep_offsets["posts"] + 50 >= max_deep) else deep_offsets["posts"] + 50
                             if not auth_failed and not rate_limited and fut_ch is not None:
                                 res_ch = fut_ch.result()
                                 if res_ch is not None:
@@ -493,7 +508,7 @@ class AFreeWorkerManager:
                                         _log(f"Chaînes AFree indisponibles (HTTP {st_ch}) — Abo chaîne en pause 5 min.")
                                     offsets["channels"] = chan_start
                                     if use_deep:
-                                        deep_offsets["channels"] = 50 if (not channels or deep_offsets["channels"] + 50 >= 1500) else deep_offsets["channels"] + 50
+                                        deep_offsets["channels"] = base_deep_p if (not channels or deep_offsets["channels"] + 50 >= max_deep) else deep_offsets["channels"] + 50
                         if auth_failed:
                             break
                         if rate_limited:
@@ -701,6 +716,10 @@ class AFreeWorkerManager:
                             soonest = min((max(1.0, cooldown_until.get(m, 0.0) - time.time()) for m in enabled), default=15.0)
                             wait_s = min(30.0, max(4.0, soonest))
                             _log(f"Toutes les méthodes sont en pause (cooldown) — reprise dans {wait_s:.0f}s...")
+                        elif oldest_mode:
+                            wait_s = 0.15
+                            if empty_page_streak % 25 == 0:
+                                _log(f"Exploration anciennes tâches (shorts={deep_offsets['shorts']}/{max_deep}, longs={deep_offsets['longs']}/{max_deep})...")
                         elif empty_page_streak % 2 == 0:
                             wait_s = 0.3
                             if empty_page_streak % 26 == 0:
