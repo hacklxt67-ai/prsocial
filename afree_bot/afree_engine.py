@@ -330,6 +330,7 @@ class AFreeWorkerManager:
                             f"✓ {label} #{target_id} (+{real_gain} ★) | "
                             f"Solde: {after_stars:.0f} ★ (+{stars_session})"
                         )
+                        _maybe_auto_withdraw(after_stars)
                     else:
                         streak = zero_streak.get(action_key, 0) + 1
                         zero_streak[action_key] = streak
@@ -351,10 +352,48 @@ class AFreeWorkerManager:
                     return "abort"
                 return "ok"
 
+            last_withdraw_attempt = 0.0
+
+            def _maybe_auto_withdraw(current_stars: Optional[float]) -> None:
+                nonlocal last_withdraw_attempt, last_known_stars
+                if not cfg.get("auto_withdraw_enabled") or current_stars is None:
+                    return
+                wallet = str(cfg.get("usdt_wallet") or "").strip()
+                network = str(cfg.get("usdt_network") or "TRC20").strip().upper()
+                if network not in ("TRC20", "ERC20"):
+                    network = "TRC20"
+                try:
+                    min_usdt = max(50.0, float(cfg.get("withdraw_min_usdt") or 50.0))
+                except (TypeError, ValueError):
+                    min_usdt = 50.0
+                required_stars = min_usdt * STARS_PER_USDT
+                if current_stars < required_stars or len(wallet) < 20:
+                    return
+                now_w = time.time()
+                if now_w - last_withdraw_attempt < 600.0:
+                    return
+                last_withdraw_attempt = now_w
+                try:
+                    api.save_usdt_wallet(wallet, network)
+                    st_w, w_res = api.request_withdrawal(wallet, network, amount_usdt=min_usdt)
+                    if st_w in (200, 201):
+                        _log(f"💸 Retrait automatique envoyé : {min_usdt:.2f} USDT ({network}) → {wallet}")
+                        cfg["last_withdraw_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                        cfg["last_withdraw_amount"] = min_usdt
+                        cfg["last_withdraw_network"] = network
+                        save_afree_account(name, cfg)
+                        last_known_stars = None
+                    else:
+                        err_w = w_res.get("error") if isinstance(w_res, dict) else str(w_res)
+                        _log(f"Retrait automatique refusé (HTTP {st_w}) : {err_w}")
+                except Exception as exc:
+                    _log(f"Erreur retrait automatique ({network}) : {exc}")
+
             try:
                 mode_lbl = "Plus anciennes d'abord (Janv. 2026+)" if oldest_mode else "Sniper Page 0 + Profondeur"
                 _log(f"Mode [{speed_key.upper()}] ({d_min:.2f}-{d_max:.2f}s) · Tri : {mode_lbl} · Méthodes : {', '.join(selected_actions)}")
-                _get_live_stars(force_log=True)
+                init_stars = _get_live_stars(force_log=True)
+                _maybe_auto_withdraw(init_stars)
                 empty_page_streak = 0
                 last_posts_fetch = 0.0
                 deep_offsets = (
@@ -462,7 +501,8 @@ class AFreeWorkerManager:
                                             rate_limited = True
                                     offsets["shorts"] = short_start
                                     if use_deep:
-                                        deep_offsets["shorts"] = base_deep_s if (not shorts or deep_offsets["shorts"] + 25 >= max_deep) else deep_offsets["shorts"] + 25
+                                        raw_s = int(getattr(api, "last_raw_counts", {}).get("shorts", len(shorts)))
+                                        deep_offsets["shorts"] = base_deep_s if (raw_s == 0 or deep_offsets["shorts"] + 25 >= max_deep) else deep_offsets["shorts"] + 25
                             if not auth_failed and not rate_limited and fut_l is not None:
                                 res_l = fut_l.result()
                                 if res_l is not None:
@@ -475,7 +515,8 @@ class AFreeWorkerManager:
                                             rate_limited = True
                                     offsets["longs"] = long_start
                                     if use_deep:
-                                        deep_offsets["longs"] = base_deep_l if (not longs or deep_offsets["longs"] + 20 >= max_deep) else deep_offsets["longs"] + 20
+                                        raw_l = int(getattr(api, "last_raw_counts", {}).get("longs", len(longs)))
+                                        deep_offsets["longs"] = base_deep_l if (raw_l == 0 or deep_offsets["longs"] + 20 >= max_deep) else deep_offsets["longs"] + 20
                             if not auth_failed and not rate_limited and fut_p is not None:
                                 res_p = fut_p.result()
                                 if res_p is not None:

@@ -135,6 +135,13 @@ class AFreeStartWorkerReq(BaseModel):
     sort_order: str = "oldest"
 
 
+class AFreeAutoWithdrawReq(BaseModel):
+    enabled: bool = True
+    usdt_wallet: str = ""
+    usdt_network: str = "TRC20"
+    withdraw_min_usdt: float = 50.0
+
+
 def _user_stat_count(data: Dict[str, Any], aliases: tuple) -> Optional[int]:
     """Read a count from AFree's current and legacy userstats response shapes."""
     roots = [data]
@@ -708,6 +715,61 @@ def api_afree_worker_stop_all():
 @app.get("/api/afree/workers/status")
 def api_afree_worker_status():
     return {"workers": afree_worker_mgr.status()}
+
+
+@app.post("/api/afree/accounts/{name}/auto-withdraw")
+def api_afree_set_auto_withdraw(name: str, req: AFreeAutoWithdrawReq):
+    accounts = {a["name"]: a for a in load_afree_accounts()}
+    acc = accounts.get(name)
+    if not acc:
+        raise HTTPException(status_code=404, detail="Profil introuvable.")
+    cfg = acc["config"]
+    net = (req.usdt_network or "TRC20").strip().upper()
+    if net not in ("TRC20", "ERC20"):
+        raise HTTPException(status_code=400, detail="Réseau invalide : choisissez TRC20 ou ERC20.")
+    wallet = (req.usdt_wallet or "").strip()
+    if req.enabled and (len(wallet) < 20 or len(wallet) > 100):
+        raise HTTPException(status_code=400, detail="Adresse USDT invalide (20 à 100 caractères).")
+    cfg["auto_withdraw_enabled"] = bool(req.enabled)
+    cfg["usdt_wallet"] = wallet
+    cfg["usdt_network"] = net
+    cfg["withdraw_min_usdt"] = max(50.0, float(req.withdraw_min_usdt or 50.0))
+    save_afree_account(name, cfg)
+    return {
+        "ok": True,
+        "auto_withdraw_enabled": cfg["auto_withdraw_enabled"],
+        "usdt_wallet": wallet,
+        "usdt_network": net,
+        "withdraw_min_usdt": cfg["withdraw_min_usdt"],
+    }
+
+
+@app.post("/api/afree/accounts/{name}/withdraw-now")
+def api_afree_withdraw_now(name: str, req: Optional[AFreeAutoWithdrawReq] = None):
+    accounts = {a["name"]: a for a in load_afree_accounts()}
+    acc = accounts.get(name)
+    if not acc:
+        raise HTTPException(status_code=404, detail="Profil introuvable.")
+    cfg = acc["config"]
+    wallet = ((req.usdt_wallet if req else "") or cfg.get("usdt_wallet") or "").strip()
+    net = ((req.usdt_network if req else "") or cfg.get("usdt_network") or "TRC20").strip().upper()
+    if net not in ("TRC20", "ERC20"):
+        raise HTTPException(status_code=400, detail="Réseau invalide : choisissez TRC20 ou ERC20.")
+    if len(wallet) < 20 or len(wallet) > 100:
+        raise HTTPException(status_code=400, detail="Adresse USDT invalide (20 à 100 caractères).")
+    amount_usdt = max(50.0, float((req.withdraw_min_usdt if req else None) or cfg.get("withdraw_min_usdt") or 50.0))
+    api = AFreeAPI(token=cfg.get("token", ""), user_id=cfg.get("userId"), proxy=cfg.get("proxy", ""))
+    st_w, res_w = api.save_usdt_wallet(wallet, net)
+    if st_w not in (200, 201):
+        raise HTTPException(status_code=400, detail=f"Erreur enregistrement wallet ({st_w}) : {res_w}")
+    st_r, res_r = api.request_withdrawal(wallet, net, amount_usdt=amount_usdt)
+    if st_r not in (200, 201):
+        err = res_r.get("error") if isinstance(res_r, dict) else str(res_r)
+        raise HTTPException(status_code=400, detail=f"Retrait refusé ({st_r}) : {err}")
+    cfg["usdt_wallet"] = wallet
+    cfg["usdt_network"] = net
+    save_afree_account(name, cfg)
+    return {"ok": True, "network": net, "wallet": wallet, "amount_usdt": amount_usdt, "response": res_r}
 
 
 if __name__ == "__main__":

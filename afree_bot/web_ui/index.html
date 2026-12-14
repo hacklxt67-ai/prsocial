@@ -378,6 +378,23 @@
               <option value="newest">Plus récentes d'abord (Page 0)</option>
             </select>
           </label>
+          <div style="grid-column:1/-1;padding-top:6px;border-top:1px solid rgba(168,85,255,.25);display:grid;gap:6px">
+            <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
+              <input type="checkbox" id="autoWithdrawEnabled" style="width:16px;height:16px"/>
+              <span>Retrait automatique dès 50 000 ★ (50 USDT)</span>
+            </label>
+            <div style="display:flex;gap:6px;align-items:center">
+              <select id="autoWithdrawNet" style="width:auto;height:30px;padding:0 8px;font-size:11px">
+                <option value="TRC20" selected>TRC20 (Tron · Recommandé)</option>
+                <option value="ERC20">ERC20 (Ethereum)</option>
+              </select>
+              <input id="autoWithdrawWallet" placeholder="Adresse USDT (T... ou 0x...)" style="flex:1;height:30px;padding:0 8px;font-size:11px"/>
+            </div>
+            <div style="display:flex;gap:6px">
+              <button type="button" class="btn-soft" style="flex:1;padding:6px;font-size:11px" onclick="saveAutoWithdraw()">Enregistrer retrait auto</button>
+              <button type="button" class="btn-soft" style="flex:1;padding:6px;font-size:11px" onclick="triggerWithdrawNow()">Retirer 50 USDT maintenant</button>
+            </div>
+          </div>
         </div>
         <div id="accountsList" class="acc-list"></div>
       </details>
@@ -996,6 +1013,23 @@
     async function delAccount(name){
       if(!confirm(`Supprimer le profil ${name} ?`))return;
       try{await api('/api/afree/accounts/'+encodeURIComponent(name),{method:'DELETE'});toast('Profil supprimé.');await loadAccounts();}
+      catch(e){toast(e.message);}
+    }
+    async function saveAutoWithdraw(){
+      const name=dashboardProfileName||(dashboardAccounts[0]&&dashboardAccounts[0].name);
+      if(!name){toast('Aucun profil actif sélectionné.');return;}
+      const enabled=Boolean(document.getElementById('autoWithdrawEnabled')?.checked);
+      const usdt_network=document.getElementById('autoWithdrawNet')?.value||'TRC20';
+      const usdt_wallet=(document.getElementById('autoWithdrawWallet')?.value||'').trim();
+      try{await api('/api/afree/accounts/'+encodeURIComponent(name)+'/auto-withdraw',{method:'POST',body:JSON.stringify({enabled,usdt_network,usdt_wallet,withdraw_min_usdt:50})});toast(`Retrait auto (${usdt_network}) enregistré pour ${name}`);}
+      catch(e){toast(e.message);}
+    }
+    async function triggerWithdrawNow(){
+      const name=dashboardProfileName||(dashboardAccounts[0]&&dashboardAccounts[0].name);
+      if(!name){toast('Aucun profil actif sélectionné.');return;}
+      const usdt_network=document.getElementById('autoWithdrawNet')?.value||'TRC20';
+      const usdt_wallet=(document.getElementById('autoWithdrawWallet')?.value||'').trim();
+      try{await api('/api/afree/accounts/'+encodeURIComponent(name)+'/withdraw-now',{method:'POST',body:JSON.stringify({enabled:true,usdt_network,usdt_wallet,withdraw_min_usdt:50})});toast(`Demande de retrait 50 USDT (${usdt_network}) envoyée !`);}
       catch(e){toast(e.message);}
     }
     async function stopAllWorkers(){await api('/api/afree/workers/stop-all',{method:'POST'});toast('Tous les workers arrêtés.');loadAccounts();}

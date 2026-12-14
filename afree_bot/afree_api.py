@@ -138,6 +138,7 @@ class AFreeAPI:
         self.session.mount("http://", adapter)
         self.token = (token or "").strip()
         self.user_id = user_id
+        self.last_raw_counts: Dict[str, int] = {"shorts": 0, "longs": 0}
         self.proxy = (proxy or "").strip()
         if self.proxy:
             self.session.proxies.update({"http": self.proxy, "https": self.proxy})
@@ -393,6 +394,7 @@ class AFreeAPI:
         collected: List[Dict[str, Any]] = []
         seen_ids = set()
         last_status = 200
+        raw_total = 0
         base = max(0, int(start_offset))
 
         for page_idx in range(max(1, int(pages))):
@@ -402,6 +404,7 @@ class AFreeAPI:
             if st != 200:
                 break
             videos = _extract_list(data, "videos", "longvideos")
+            raw_total += len(videos)
             if not videos:
                 break
             for v in videos:
@@ -417,6 +420,7 @@ class AFreeAPI:
                 collected.append(v)
 
         collected.sort(key=_video_sort_key, reverse=bool(newest_first))
+        self._last_collect_raw = raw_total
         return last_status, collected
 
     def get_newest_shorts(
@@ -429,9 +433,11 @@ class AFreeAPI:
         newest_first: bool = True,
     ) -> Tuple[int, List[Dict[str, Any]]]:
         """Fetch paginated short videos, deduplicate, filter, and sort newest or oldest first."""
-        return self._collect_newest_videos(
+        st, items = self._collect_newest_videos(
             self.get_videos_page, pages, limit, exclude_liked, exclude_own, start_offset, newest_first=newest_first
         )
+        self.last_raw_counts["shorts"] = int(getattr(self, "_last_collect_raw", 0))
+        return st, items
 
     def get_newest_longvideos(
         self,
@@ -443,9 +449,11 @@ class AFreeAPI:
         newest_first: bool = True,
     ) -> Tuple[int, List[Dict[str, Any]]]:
         """Fetch paginated long videos, deduplicate, filter, and sort newest or oldest first."""
-        return self._collect_newest_videos(
+        st, items = self._collect_newest_videos(
             self.get_longvideos_page, pages, limit, exclude_liked, exclude_own, start_offset, newest_first=newest_first
         )
+        self.last_raw_counts["longs"] = int(getattr(self, "_last_collect_raw", 0))
+        return st, items
 
     def like_short(self, video_id: Any, timeout: float = 15.0) -> Tuple[int, Dict[str, Any]]:
         """Send +1 star like on a short video."""
@@ -657,3 +665,44 @@ class AFreeAPI:
         except Exception:
             data = {"error": resp.text}
         return resp.status_code, data
+
+    def save_usdt_wallet(self, wallet: str, network: str = "TRC20", timeout: float = 15.0) -> Tuple[int, Any]:
+        """Save USDT withdrawal address (TRC20 or ERC20) on AFree."""
+        if self.user_id is None:
+            return 400, {"error": "userId manquant"}
+        net = (network or "TRC20").strip().upper()
+        if net not in ("TRC20", "ERC20"):
+            net = "TRC20"
+        resp = self.session.post(
+            f"{BASE_URL}/api/users/{self.user_id}/usdt-wallet",
+            json={"usdt_wallet": (wallet or "").strip(), "usdt_network": net},
+            timeout=timeout,
+        )
+        return _parse_json_response(resp)
+
+    def request_withdrawal(
+        self, wallet: str, network: str = "TRC20", amount_usdt: float = 50.0, timeout: float = 15.0
+    ) -> Tuple[int, Any]:
+        """Submit a USDT withdrawal request (minimum 50 USDT = 50,000 stars)."""
+        if self.user_id is None:
+            return 400, {"error": "userId manquant"}
+        net = (network or "TRC20").strip().upper()
+        if net not in ("TRC20", "ERC20"):
+            net = "TRC20"
+        resp = self.session.post(
+            f"{BASE_URL}/api/users/{self.user_id}/withdrawals",
+            json={
+                "usdt_wallet": (wallet or "").strip(),
+                "usdt_network": net,
+                "usdt_amount": round(float(amount_usdt), 2),
+            },
+            timeout=timeout,
+        )
+        return _parse_json_response(resp)
+
+    def get_withdrawals(self, timeout: float = 15.0) -> Tuple[int, Any]:
+        """Fetch existing withdrawal requests for current user."""
+        if self.user_id is None:
+            return 400, {"error": "userId manquant"}
+        resp = self.session.get(f"{BASE_URL}/api/users/{self.user_id}/withdrawals", timeout=timeout)
+        return _parse_json_response(resp)
