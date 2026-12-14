@@ -117,7 +117,7 @@ def _item_id(item: Dict[str, Any]) -> Any:
 SPEED_PRESETS: Dict[str, tuple] = {
     "normal": (2.2, 3.8),
     "rapide": (1.2, 2.2),
-    "turbo": (0.10, 0.22),
+    "turbo": (0.05, 0.12),
 }
 
 
@@ -305,7 +305,7 @@ class AFreeWorkerManager:
                 if st_code in (200, 201):
                     rate_limit_streak = 0
                     seen_map[seen_key].add(str(target_id))
-                    cfg[seen_key] = list(seen_map[seen_key])[-2000:]
+                    cfg[seen_key] = list(seen_map[seen_key])[-25000:]
 
                     inline_stars = _extract_stars_value(res) if isinstance(res, dict) else None
                     after_stars = inline_stars if inline_stars is not None else _get_live_stars()
@@ -473,7 +473,7 @@ class AFreeWorkerManager:
                         def _fetch_channels():
                             return api.get_channels(start=chan_start, limit=50)
 
-                        max_deep = 5000 if oldest_mode else 1500
+                        max_deep = 250000 if oldest_mode else 1500
                         base_deep_s = 0 if oldest_mode else 25
                         base_deep_l = 0 if oldest_mode else 20
                         base_deep_p = 0 if oldest_mode else 50
@@ -515,7 +515,7 @@ class AFreeWorkerManager:
                                     offsets["shorts"] = short_start
                                     if use_deep:
                                         raw_s = int(getattr(api, "last_raw_counts", {}).get("shorts", len(shorts)))
-                                        deep_offsets["shorts"] = base_deep_s if (raw_s == 0 or deep_offsets["shorts"] + step_s >= max_deep) else deep_offsets["shorts"] + step_s
+                                        deep_offsets["shorts"] = base_deep_s if (raw_s < step_s or deep_offsets["shorts"] + step_s >= max_deep) else deep_offsets["shorts"] + step_s
                             if not auth_failed and not rate_limited and need_longs:
                                 if res_l is not None:
                                     all_timed_out = False
@@ -528,7 +528,7 @@ class AFreeWorkerManager:
                                     offsets["longs"] = long_start
                                     if use_deep:
                                         raw_l = int(getattr(api, "last_raw_counts", {}).get("longs", len(longs)))
-                                        deep_offsets["longs"] = base_deep_l if (raw_l == 0 or deep_offsets["longs"] + step_l >= max_deep) else deep_offsets["longs"] + step_l
+                                        deep_offsets["longs"] = base_deep_l if (raw_l < step_l or deep_offsets["longs"] + step_l >= max_deep) else deep_offsets["longs"] + step_l
                             if not auth_failed and not rate_limited and need_posts:
                                 if res_p is not None:
                                     all_timed_out = False
@@ -770,9 +770,9 @@ class AFreeWorkerManager:
                             wait_s = min(30.0, max(4.0, soonest))
                             _log(f"Toutes les méthodes sont en pause (cooldown) — reprise dans {wait_s:.0f}s...")
                         elif oldest_mode:
-                            wait_s = 0.15
-                            if empty_page_streak % 25 == 0:
-                                _log(f"Exploration anciennes tâches (shorts={deep_offsets['shorts']}/{max_deep}, longs={deep_offsets['longs']}/{max_deep})...")
+                            wait_s = 0.05
+                            if empty_page_streak % 10 == 0:
+                                _log(f"Exploration catalogue complet (shorts={deep_offsets['shorts']}, longs={deep_offsets['longs']})...")
                         elif empty_page_streak % 2 == 0:
                             wait_s = 0.3
                             if empty_page_streak % 26 == 0:
