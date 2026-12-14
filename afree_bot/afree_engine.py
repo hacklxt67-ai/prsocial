@@ -417,71 +417,97 @@ class AFreeWorkerManager:
                         def _fetch_channels():
                             return api.get_channels(start=chan_start, limit=50)
 
+                        def _safe_call(fn, label_feed: str):
+                            try:
+                                return fn()
+                            except (requests.ConnectionError, requests.Timeout) as exc:
+                                _log(f"Délai réseau sur {label_feed} — ignoré pour ce cycle ({exc.__class__.__name__}).")
+                                return None
+
                         rate_limited = False
                         auth_failed = False
-                        with ThreadPoolExecutor(max_workers=4) as pool:
-                            fut_s = pool.submit(_fetch_shorts) if need_shorts else None
-                            fut_l = pool.submit(_fetch_longs) if need_longs else None
-                            fut_p = pool.submit(_fetch_posts) if need_posts else None
-                            fut_ch = pool.submit(_fetch_channels) if need_channels else None
+                        all_timed_out = True
+                        with ThreadPoolExecutor(max_workers=2) as pool:
+                            fut_s = pool.submit(_safe_call, _fetch_shorts, "shorts") if need_shorts else None
+                            fut_l = pool.submit(_safe_call, _fetch_longs, "vidéos longues") if need_longs else None
+                            fut_p = pool.submit(_safe_call, _fetch_posts, "posts") if need_posts else None
+                            fut_ch = pool.submit(_safe_call, _fetch_channels, "chaînes") if need_channels else None
                             if fut_s is not None:
-                                st_v, shorts = fut_s.result()
-                                if st_v in (401, 403):
-                                    _log(f"Session refusée (HTTP {st_v}). Reconnectez ce compte.")
-                                    auth_failed = True
-                                elif st_v == 429:
-                                    if _handle_rate_limit(None, "lecture shorts"):
+                                res_s = fut_s.result()
+                                if res_s is not None:
+                                    all_timed_out = False
+                                    st_v, shorts = res_s
+                                    if st_v in (401, 403):
+                                        _log(f"Session refusée (HTTP {st_v}). Reconnectez ce compte.")
                                         auth_failed = True
-                                    else:
-                                        rate_limited = True
-                                offsets["shorts"] = short_start
-                                if use_deep:
-                                    deep_offsets["shorts"] = 25 if (not shorts or deep_offsets["shorts"] + 25 >= 1500) else deep_offsets["shorts"] + 25
+                                    elif st_v == 429:
+                                        if _handle_rate_limit(None, "lecture shorts"):
+                                            auth_failed = True
+                                        else:
+                                            rate_limited = True
+                                    offsets["shorts"] = short_start
+                                    if use_deep:
+                                        deep_offsets["shorts"] = 25 if (not shorts or deep_offsets["shorts"] + 25 >= 1500) else deep_offsets["shorts"] + 25
                             if not auth_failed and not rate_limited and fut_l is not None:
-                                st_l, longs = fut_l.result()
-                                if st_l == 429:
-                                    if _handle_rate_limit(None, "lecture vidéos longues"):
-                                        auth_failed = True
-                                    else:
-                                        rate_limited = True
-                                offsets["longs"] = long_start
-                                if use_deep:
-                                    deep_offsets["longs"] = 20 if (not longs or deep_offsets["longs"] + 20 >= 1500) else deep_offsets["longs"] + 20
+                                res_l = fut_l.result()
+                                if res_l is not None:
+                                    all_timed_out = False
+                                    st_l, longs = res_l
+                                    if st_l == 429:
+                                        if _handle_rate_limit(None, "lecture vidéos longues"):
+                                            auth_failed = True
+                                        else:
+                                            rate_limited = True
+                                    offsets["longs"] = long_start
+                                    if use_deep:
+                                        deep_offsets["longs"] = 20 if (not longs or deep_offsets["longs"] + 20 >= 1500) else deep_offsets["longs"] + 20
                             if not auth_failed and not rate_limited and fut_p is not None:
-                                st_p, posts = fut_p.result()
-                                last_posts_fetch = time.time() if not posts else 0.0
-                                if st_p == 429:
-                                    if _handle_rate_limit(None, "lecture posts"):
-                                        auth_failed = True
-                                    else:
-                                        rate_limited = True
-                                elif st_p == 404 or st_p == 410:
-                                    cooldown_until["react"] = time.time() + 300.0
-                                    _log(f"Posts AFree indisponibles (HTTP {st_p}) — Réaction post en pause 5 min.")
-                                elif st_p != 200:
-                                    _log(f"Lecture posts impossible (HTTP {st_p}).")
-                                offsets["posts"] = post_start
-                                if use_deep:
-                                    deep_offsets["posts"] = 50 if (not posts or deep_offsets["posts"] + 50 >= 1500) else deep_offsets["posts"] + 50
+                                res_p = fut_p.result()
+                                if res_p is not None:
+                                    all_timed_out = False
+                                    st_p, posts = res_p
+                                    last_posts_fetch = time.time() if not posts else 0.0
+                                    if st_p == 429:
+                                        if _handle_rate_limit(None, "lecture posts"):
+                                            auth_failed = True
+                                        else:
+                                            rate_limited = True
+                                    elif st_p == 404 or st_p == 410:
+                                        cooldown_until["react"] = time.time() + 300.0
+                                        _log(f"Posts AFree indisponibles (HTTP {st_p}) — Réaction post en pause 5 min.")
+                                    elif st_p != 200:
+                                        _log(f"Lecture posts impossible (HTTP {st_p}).")
+                                    offsets["posts"] = post_start
+                                    if use_deep:
+                                        deep_offsets["posts"] = 50 if (not posts or deep_offsets["posts"] + 50 >= 1500) else deep_offsets["posts"] + 50
                             if not auth_failed and not rate_limited and fut_ch is not None:
-                                st_ch, channels = fut_ch.result()
-                                if st_ch == 429:
-                                    if _handle_rate_limit("follow_channel", "lecture chaînes"):
-                                        auth_failed = True
-                                elif st_ch in (404, 410):
-                                    cooldown_until["follow_channel"] = time.time() + 300.0
-                                    _log(f"Chaînes AFree indisponibles (HTTP {st_ch}) — Abo chaîne en pause 5 min.")
-                                offsets["channels"] = chan_start
-                                if use_deep:
-                                    deep_offsets["channels"] = 50 if (not channels or deep_offsets["channels"] + 50 >= 1500) else deep_offsets["channels"] + 50
+                                res_ch = fut_ch.result()
+                                if res_ch is not None:
+                                    all_timed_out = False
+                                    st_ch, channels = res_ch
+                                    if st_ch == 429:
+                                        if _handle_rate_limit("follow_channel", "lecture chaînes"):
+                                            auth_failed = True
+                                    elif st_ch in (404, 410):
+                                        cooldown_until["follow_channel"] = time.time() + 300.0
+                                        _log(f"Chaînes AFree indisponibles (HTTP {st_ch}) — Abo chaîne en pause 5 min.")
+                                    offsets["channels"] = chan_start
+                                    if use_deep:
+                                        deep_offsets["channels"] = 50 if (not channels or deep_offsets["channels"] + 50 >= 1500) else deep_offsets["channels"] + 50
                         if auth_failed:
                             break
                         if rate_limited:
                             continue
+                        if all_timed_out and (need_shorts or need_longs or need_posts or need_channels):
+                            raise requests.Timeout("Tous les flux AFree ont expiré (timeout)")
                     except (requests.ConnectionError, requests.Timeout) as exc:
                         network_failures += 1
-                        pause = min(60.0, 2.0 ** min(network_failures, 6))
-                        _log(f"Réseau indisponible : {exc}. Nouvelle tentative dans {pause:.0f}s.")
+                        try:
+                            api.session.close()
+                        except Exception:
+                            pass
+                        pause = min(8.0, 2.0 * network_failures)
+                        _log(f"Réseau instable ({exc.__class__.__name__}) — reconnexion propre dans {pause:.0f}s.")
                         if stop_ev.wait(pause):
                             break
                         continue

@@ -553,7 +553,7 @@ class AFreeAPI:
         target_cids = [cid for cid in target_cids if cid is not None]
         if not target_cids:
             return 200, []
-        with ThreadPoolExecutor(max_workers=min(5, len(target_cids))) as pool:
+        with ThreadPoolExecutor(max_workers=min(2, len(target_cids))) as pool:
             for st_m, msgs in pool.map(lambda cid: self.get_channel_posts(cid, timeout=timeout), target_cids):
                 if st_m != 200:
                     continue
