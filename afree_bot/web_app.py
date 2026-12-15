@@ -37,7 +37,11 @@ from afree_bot.afree_engine import (
 from afree_bot.instaddr_client import InstAddrClient
 from pc_bot.license_manager import UniversalLicenseManager
 
-WEB_UI_PATH = os.environ.get("AFREE_WEB_UI_PATH") or os.path.join(current_dir, "web_ui", "index.html")
+WEB_UI_PATH = os.environ.get("AFREE_WEB_UI_PATH") or (
+    os.path.join(getattr(sys, "_MEIPASS", os.path.dirname(sys.executable)), "afree_bot", "web_ui", "index.html")
+    if getattr(sys, "frozen", False)
+    else os.path.join(current_dir, "web_ui", "index.html")
+)
 
 app = FastAPI(title="AFree Boost Pro")
 
@@ -205,6 +209,16 @@ def afree_background_image():
     bg_path = os.path.join(os.path.dirname(WEB_UI_PATH), "bg.jpg")
     if not os.path.isfile(bg_path):
         raise HTTPException(status_code=404, detail="Image de fond introuvable.")
+    return FileResponse(bg_path, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=86400"})
+
+
+@app.get("/web_ui/pc-bg.jpg")
+def afree_pc_background_image():
+    bg_path = os.path.join(os.path.dirname(WEB_UI_PATH), "pc-bg.jpg")
+    if not os.path.isfile(bg_path):
+        bg_path = os.path.join(os.path.dirname(WEB_UI_PATH), "bg.jpg")
+    if not os.path.isfile(bg_path):
+        raise HTTPException(status_code=404, detail="Image de fond PC introuvable.")
     return FileResponse(bg_path, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=86400"})
 
 
@@ -772,5 +786,31 @@ def api_afree_withdraw_now(name: str, req: Optional[AFreeAutoWithdrawReq] = None
     return {"ok": True, "network": net, "wallet": wallet, "amount_usdt": amount_usdt, "response": res_r}
 
 
+def _find_free_port(preferred: int = 8788) -> int:
+    import socket
+    for port in (preferred, 0):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", port))
+                return s.getsockname()[1]
+        except OSError:
+            continue
+    return preferred
+
+
 if __name__ == "__main__":
-    uvicorn.run(app, host="127.0.0.1", port=8788, log_level="warning", access_log=False)
+    import webbrowser
+    port = int(os.environ.get("AFREE_PORT") or _find_free_port(8788))
+    url = f"http://127.0.0.1:{port}/"
+    print(f"AFree Boost Pro PC demarre sur {url}")
+
+    def _open_browser_when_ready():
+        time.sleep(1.0)
+        try:
+            webbrowser.open(url)
+        except Exception:
+            pass
+
+    if os.environ.get("AFREE_NO_BROWSER") != "1":
+        threading.Thread(target=_open_browser_when_ready, daemon=True).start()
+    uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning", access_log=False)
