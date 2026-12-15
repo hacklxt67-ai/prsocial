@@ -799,18 +799,47 @@ def _find_free_port(preferred: int = 8788) -> int:
 
 
 if __name__ == "__main__":
-    import webbrowser
+    import urllib.request
     port = int(os.environ.get("AFREE_PORT") or _find_free_port(8788))
     url = f"http://127.0.0.1:{port}/"
-    print(f"AFree Boost Pro PC demarre sur {url}")
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning", access_log=False)
+    server = uvicorn.Server(config)
+    srv_thread = threading.Thread(target=server.run, daemon=True)
+    srv_thread.start()
 
-    def _open_browser_when_ready():
-        time.sleep(1.0)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    for _ in range(50):
         try:
-            webbrowser.open(url)
+            with opener.open(f"http://127.0.0.1:{port}/health", timeout=1) as resp:
+                if resp.status == 200:
+                    break
         except Exception:
-            pass
+            time.sleep(0.1)
 
-    if os.environ.get("AFREE_NO_BROWSER") != "1":
-        threading.Thread(target=_open_browser_when_ready, daemon=True).start()
-    uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning", access_log=False)
+    if os.environ.get("AFREE_NO_BROWSER") == "1" or os.environ.get("AFREE_HEADLESS") == "1":
+        try:
+            while srv_thread.is_alive():
+                time.sleep(0.5)
+        except KeyboardInterrupt:
+            server.should_exit = True
+    else:
+        try:
+            import webview
+            webview.create_window(
+                "AFree Boost Pro",
+                url,
+                width=1024,
+                height=576,
+                resizable=True,
+                background_color="#030816",
+            )
+            webview.start()
+            server.should_exit = True
+        except Exception:
+            import webbrowser
+            webbrowser.open(url)
+            try:
+                while srv_thread.is_alive():
+                    time.sleep(0.5)
+            except KeyboardInterrupt:
+                server.should_exit = True

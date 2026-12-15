@@ -23,7 +23,7 @@ if not exist "%BUILD_PYTHON%" (
 "%BUILD_PYTHON%" -c "from PIL import Image; im=Image.open(r'afree_bot\web_ui\logo.png').convert('RGBA'); im.save(r'afree_bot\afree-bot.ico',format='ICO',sizes=[(16,16),(24,24),(32,32),(48,48),(64,64),(128,128),(256,256)])"
 if errorlevel 1 exit /b 1
 
-"%BUILD_PYTHON%" -m PyInstaller --noconfirm --clean --onedir --console ^
+"%BUILD_PYTHON%" -m PyInstaller --noconfirm --clean --onedir --windowed ^
   --name "AFree_Bot_PC" ^
   --distpath "%DIST_DIR%" ^
   --workpath "%BUILD_DIR%\app" ^
@@ -32,6 +32,10 @@ if errorlevel 1 exit /b 1
   --paths "%PROJECT_DIR%pc_bot" ^
   --icon "afree_bot\afree-bot.ico" ^
   --add-data "afree_bot\web_ui;afree_bot\web_ui" ^
+  --collect-all webview ^
+  --collect-all pythonnet ^
+  --collect-all clr_loader ^
+  --hidden-import webview ^
   --hidden-import uvicorn.logging ^
   --hidden-import uvicorn.loops.auto ^
   --hidden-import uvicorn.protocols.http.auto ^
