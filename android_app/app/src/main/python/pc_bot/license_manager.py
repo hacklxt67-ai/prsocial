@@ -281,25 +281,25 @@ class UniversalLicenseManager:
         }
 
     def verify_key_with_cache(self, key: str, cache_seconds: float = 120.0) -> Tuple[bool, str, Dict[str, Any]]:
-        """Verify against the licensing server; avoid redundant /device/verify roundtrips when a key is saved."""
+        """Verify against the licensing server; skip redundant /device/verify 404 only on Netlify when a key is saved."""
         normalized = (key or "").strip().upper()
-        if normalized:
+        is_netlify = self.server_url.rstrip("/").lower() == DEFAULT_SERVER_URL.lower()
+        if normalized and is_netlify:
             valid, message, info = self.verify_key(normalized)
             info = info if isinstance(info, dict) else {}
             if valid:
                 return True, message, info
-            status = str(info.get("status") or "").upper()
-            if status in {"REVOKED", "EXPIRED", "DEVICE_MISMATCH", "DELETED", "INVALID_SIGNATURE"}:
-                return False, message, info
-            # Fallback to device entitlement only if the key itself wasn't found/reachable
-            device_valid, device_message, device_info = self.verify_device_entitlement_with_cache(cache_seconds)
-            if device_valid:
-                return True, device_message, device_info
             return False, message, info
         device_valid, device_message, device_info = self.verify_device_entitlement_with_cache(cache_seconds)
         if device_valid:
             return True, device_message, device_info
-        return False, device_message or "Aucune licence enregistrée sur cet appareil.", device_info
+        if not normalized:
+            return False, device_message or "Aucune licence enregistrée sur cet appareil.", device_info
+        valid, message, info = self.verify_key(normalized)
+        info = info if isinstance(info, dict) else {}
+        if valid:
+            return True, message, info
+        return False, message, info
 
     @staticmethod
     def _license_expiry_timestamp(value):

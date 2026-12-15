@@ -1537,6 +1537,14 @@ class UniversalSilentEngine:
                             wait_s = max(30, min(180, retry_min * 60))
                         action_cooldowns[(plat, action.lower())] = time.time() + wait_s
                         UI.step(f"⏳ Quota serveur PR.Social [{plat.upper()}/{action}] : nouvelle tentative dans {wait_s}s.", "info")
+                    elif start_st == 503 or (isinstance(start_res, dict) and start_res.get("maintenance") is True):
+                        start_500_streak = 0
+                        UI.step("⏸️ PR.Social en maintenance temporaire (HTTP 503 / pause20261215) — pause 30s...", "warning")
+                        for _ in range(30):
+                            if self.stop_requested:
+                                break
+                            time.sleep(1)
+                        break
                     elif start_st >= 500 or "server error" in err_msg.lower():
                         start_500_streak += 1
                         self.failed_tasks[task_id] = time.time() + 120
