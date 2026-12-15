@@ -1,6 +1,6 @@
 @echo off
 setlocal EnableExtensions
-title Build AFree Boost Pro PC Portable
+title Build AFree Boost Pro PC (Single EXE)
 
 set "PROJECT_DIR=%~dp0"
 set "DIST_DIR=%PROJECT_DIR%dist"
@@ -10,11 +10,12 @@ set "TEMP=D:\Temp"
 set "TMP=D:\Temp"
 
 cd /d "%PROJECT_DIR%"
-echo Building AFree Boost Pro PC portable package...
+echo Building AFree Boost Pro PC single standalone EXE...
 
 taskkill /F /IM AFree_Bot_PC.exe >nul 2>&1 || ver >nul
 
 if exist "%DIST_DIR%\AFree_Bot_PC" rmdir /S /Q "%DIST_DIR%\AFree_Bot_PC"
+if exist "%DIST_DIR%\AFree_Bot_PC.exe" del /F /Q "%DIST_DIR%\AFree_Bot_PC.exe"
 if not exist "%BUILD_PYTHON%" (
   echo [ERREUR] build_venv introuvable: %BUILD_PYTHON%
   exit /b 1
@@ -23,7 +24,7 @@ if not exist "%BUILD_PYTHON%" (
 "%BUILD_PYTHON%" -c "from PIL import Image; im=Image.open(r'afree_bot\web_ui\logo.png').convert('RGBA'); im.save(r'afree_bot\afree-bot.ico',format='ICO',sizes=[(16,16),(24,24),(32,32),(48,48),(64,64),(128,128),(256,256)])"
 if errorlevel 1 exit /b 1
 
-"%BUILD_PYTHON%" -m PyInstaller --noconfirm --clean --onedir --windowed ^
+"%BUILD_PYTHON%" -m PyInstaller --noconfirm --clean --onefile --windowed ^
   --name "AFree_Bot_PC" ^
   --distpath "%DIST_DIR%" ^
   --workpath "%BUILD_DIR%\app" ^
@@ -54,9 +55,4 @@ if errorlevel 1 exit /b 1
   afree_bot\web_app.py
 if errorlevel 1 exit /b 1
 
-if exist "%DIST_DIR%\AFree_Bot_PC_Portable.zip" del /F /Q "%DIST_DIR%\AFree_Bot_PC_Portable.zip"
-powershell -NoProfile -Command "Compress-Archive -Path '%DIST_DIR%\AFree_Bot_PC\*' -DestinationPath '%DIST_DIR%\AFree_Bot_PC_Portable.zip' -Force"
-if errorlevel 1 exit /b 1
-
-echo [OK] Build complete: %DIST_DIR%\AFree_Bot_PC\AFree_Bot_PC.exe
-echo [OK] Portable zip : %DIST_DIR%\AFree_Bot_PC_Portable.zip
+echo [OK] Single EXE ready: %DIST_DIR%\AFree_Bot_PC.exe
