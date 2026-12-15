@@ -27,18 +27,6 @@
     .dashboard-mode .topbar,.dashboard-mode .container>.tabs{display:none}
     .dashboard-mode .container{max-width:720px;min-height:calc(100dvh - 40px);padding:12px 16px 20px;gap:0}
     .dashboard-mode #tab-dash{min-height:calc(100dvh - 70px);align-content:start;gap:14px}
-    @media(min-width:760px){
-      body{background:#030816 url('/web_ui/pc-bg.jpg') center/cover fixed no-repeat;padding-bottom:16px}
-      .dashboard-background-video{display:none}
-      .container,.dashboard-mode .container{
-        max-width:100%;width:100%;min-height:100vh;
-        margin:0;padding:14px 18px 18px;border-radius:0;
-        background:rgba(3,8,22,.34);
-        border:0;box-shadow:none;
-      }
-      .dashboard-mode #tab-dash{min-height:0;gap:12px}
-      .dashboard-mode .dashboard-metrics{grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
-    }
     .profile-banner{position:relative;isolation:isolate;overflow:hidden;display:grid;grid-template-columns:70px minmax(0,1fr) 1px 46px auto;align-items:center;gap:10px;min-height:116px;padding:12px 12px;border:1px solid #a826ff;border-radius:28px;background:radial-gradient(ellipse at 4% 50%,rgba(96,0,255,.42),transparent 34%),linear-gradient(105deg,rgba(9,4,37,.96),rgba(3,9,34,.96) 56%,rgba(2,7,27,.94));box-shadow:0 0 20px rgba(165,42,255,.54),inset 0 0 18px rgba(51,137,255,.14)}
     .profile-banner::before,.metric-card::before{content:"";position:absolute;inset:0;z-index:-1;pointer-events:none;background:linear-gradient(122deg,transparent 12%,rgba(235,0,255,.24) 16%,transparent 24%,transparent 75%,rgba(0,201,255,.25) 84%,transparent 91%)}
     .profile-avatar{position:relative;width:70px;height:70px;border-radius:50%;display:grid;place-items:center;background:radial-gradient(circle at 35% 28%,#8b35ff,#260070 70%,#08072f);border:2px solid #dc8bff;box-shadow:0 0 8px #f0b5ff,0 0 20px #a800ff;color:#fff;font-size:38px;font-weight:800}
@@ -303,6 +291,23 @@
     .pull-refresh-spinner{width:17px;height:17px;flex:0 0 17px;border:2px solid rgba(220,205,255,.36);border-top-color:#f0c8ff;border-right-color:#a855ff;border-radius:50%;animation:pull-refresh-spin .72s linear infinite}
     .pull-refresh-indicator [data-refresh-text]{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
     @keyframes pull-refresh-spin{to{transform:rotate(360deg)}}
+    @media(min-width:760px){
+      html,body{background:#030816 url('/web_ui/pc-bg.jpg?v=20261215-1') center/cover fixed no-repeat!important;padding-bottom:14px!important}
+      body::before{background:linear-gradient(180deg,rgba(2,6,20,.28),rgba(2,6,20,.24))!important}
+      .dashboard-background-img,.dashboard-background-video{display:none!important}
+      .gate{background:#030816 url('/web_ui/pc-bg.jpg?v=20261215-1') center/cover no-repeat!important}
+      .gate-card{background:rgba(4,12,34,.82);backdrop-filter:blur(12px);border:1px solid rgba(56,189,248,.48);box-shadow:0 0 34px rgba(14,165,233,.35)}
+      .container,.dashboard-mode .container{
+        max-width:100%!important;width:100%!important;min-height:100vh;
+        margin:0!important;padding:10px 16px 86px!important;border-radius:0!important;
+        background:transparent!important;border:0!important;box-shadow:none!important;
+      }
+      .dashboard-mode #tab-dash{min-height:0;gap:10px}
+      .dashboard-mode .dashboard-metrics{display:grid!important;grid-template-columns:repeat(3,minmax(0,1fr))!important;gap:10px!important}
+      .dashboard-mode #tab-dash .metric-card{grid-template-columns:56px minmax(0,1fr) 68px!important;min-height:92px!important;height:92px!important;padding:8px 10px!important;transform:none!important;margin-block:0!important}
+      .dashboard-mode #tab-dash .profile-banner{transform:none!important;margin-block:0!important;min-height:90px!important;height:90px!important}
+      .dashboard-mode #tab-dash .launch-dock{bottom:10px}
+    }
   </style>
 </head>
 <body class="dashboard-mode">
