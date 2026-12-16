@@ -2183,6 +2183,122 @@ def api_account_live(name: str):
     }
 
 
+class SocialStartVerifyReq(BaseModel):
+    platform: str = "instagram"
+    username: str
+
+
+class SocialBioVerifyReq(BaseModel):
+    account_id: int
+    platform: str = "instagram"
+    username: str
+
+
+class IgPoolImportReq(BaseModel):
+    raw_text: str = ""
+    replace: bool = False
+
+
+@app.post("/api/accounts/{name}/socials/start-verify")
+def api_account_social_start_verify(name: str, req: SocialStartVerifyReq):
+    _, cfg_path = _account_paths(name)
+    if not os.path.exists(cfg_path):
+        raise HTTPException(status_code=404, detail="Profil introuvable.")
+    uname = (req.username or "").strip().lstrip("@")
+    plat = (req.platform or "instagram").strip().lower()
+    if not uname:
+        raise HTTPException(status_code=400, detail="Nom d'utilisateur requis.")
+    cfg = json.load(open(cfg_path, encoding="utf-8"))
+    client = _make_api_for_profile(cfg)
+    st, data = client.request("POST", "/profile/socials/start-verify", json_data={"platform": plat, "username": uname}, timeout=15)
+    if st < 200 or st >= 300 or not isinstance(data, dict) or not data.get("ok"):
+        err = data.get("error") or data.get("message") if isinstance(data, dict) else f"HTTP {st}"
+        raise HTTPException(status_code=400, detail=str(err or f"Erreur PR.Social ({st})"))
+    return {
+        "ok": True,
+        "account_id": data.get("account_id"),
+        "code": data.get("code", ""),
+        "platform": data.get("platform", plat),
+        "username": data.get("username", uname),
+    }
+
+
+@app.post("/api/accounts/{name}/socials/bio-verify")
+def api_account_social_bio_verify(name: str, req: SocialBioVerifyReq):
+    _, cfg_path = _account_paths(name)
+    if not os.path.exists(cfg_path):
+        raise HTTPException(status_code=404, detail="Profil introuvable.")
+    cfg = json.load(open(cfg_path, encoding="utf-8"))
+    client = _make_api_for_profile(cfg)
+    st, data = client.request(
+        "POST",
+        "/profile/socials/bio-verify",
+        json_data={
+            "account_id": int(req.account_id),
+            "platform": (req.platform or "instagram").strip().lower(),
+            "username": (req.username or "").strip().lstrip("@"),
+        },
+        timeout=25,
+    )
+    if 200 <= st < 300 and isinstance(data, dict) and data.get("ok"):
+        with _LIVE_ACCOUNT_LOCK:
+            _LIVE_ACCOUNT_CACHE.pop(name, None)
+        return {"ok": True, "data": data}
+    err = data.get("error") or data.get("message") if isinstance(data, dict) else f"HTTP {st}"
+    raise HTTPException(status_code=400, detail=str(err or f"Vérification bio échouée ({st})"))
+
+
+@app.get("/api/accounts/{name}/ig-pool")
+def api_account_get_ig_pool(name: str):
+    _, cfg_path = _account_paths(name)
+    if not os.path.exists(cfg_path):
+        raise HTTPException(status_code=404, detail="Profil introuvable.")
+    cfg = json.load(open(cfg_path, encoding="utf-8"))
+    pool = cfg.get("ig_cookies_pool") if isinstance(cfg.get("ig_cookies_pool"), dict) else {}
+    return {"ok": True, "count": len(pool), "limit": 500, "usernames": sorted(pool.keys())}
+
+
+@app.post("/api/accounts/{name}/ig-pool")
+def api_account_save_ig_pool(name: str, req: IgPoolImportReq):
+    _, cfg_path = _account_paths(name)
+    if not os.path.exists(cfg_path):
+        raise HTTPException(status_code=404, detail="Profil introuvable.")
+    cfg = json.load(open(cfg_path, encoding="utf-8"))
+    pool = {} if req.replace else dict(cfg.get("ig_cookies_pool") or {})
+    raw = (req.raw_text or "").strip()
+    added = 0
+    if raw:
+        try:
+            parsed = json.loads(raw)
+        except Exception:
+            parsed = None
+        if isinstance(parsed, dict):
+            for k, v in parsed.items():
+                u = str(k or "").strip().lstrip("@").lower()
+                if u and v and len(pool) < 500:
+                    pool[u] = v
+                    added += 1
+        else:
+            for line in raw.splitlines():
+                ln = line.strip()
+                if not ln or ln.startswith("#"):
+                    continue
+                sep = "|" if "|" in ln else (";" if ";" in ln and "=" not in ln.split(";", 1)[0] else "")
+                if sep:
+                    u_part, ck_part = ln.split(sep, 1)
+                    u = u_part.strip().lstrip("@").lower()
+                    ck = ck_part.strip()
+                    if u and ck and len(pool) < 500:
+                        pool[u] = ck
+                        added += 1
+    cfg["ig_cookies_pool"] = pool
+    tmp_path = cfg_path + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2, ensure_ascii=False)
+    os.replace(tmp_path, cfg_path)
+    return {"ok": True, "added": added, "count": len(pool), "limit": 500, "usernames": sorted(pool.keys())}
+
+
 @app.get("/api/accounts/{name}/distribution")
 def api_task_distribution(name: str):
     p_dir = os.path.join(ACCOUNTS_BASE_DIR, name)

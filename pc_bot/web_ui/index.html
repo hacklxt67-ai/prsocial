@@ -1503,6 +1503,7 @@
               </div>
               <div id="advBox" style="display:none">
                 <div class="inp-wrap"><input id="accIg" placeholder="ig_cookies (optionnel)" /></div>
+                <div class="inp-wrap"><textarea id="accIgPool" rows="2" placeholder="Pool multi-IG (max 500, 1/ligne : pseudo|sessionid=...; csrftoken=...)" style="width:100%;background:transparent;border:0;color:#e2e8f0;font-size:11.5px;resize:vertical;outline:none"></textarea></div>
                 <div class="inp-wrap"><input id="accTt" placeholder="tt_cookies (optionnel)" /></div>
                 <div class="inp-wrap"><input id="accYt" placeholder="yt_cookies (optionnel)" /></div>
                 <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
@@ -2399,7 +2400,69 @@
     function toggleManagedRow(index,checked){const row=managedVisibleRows[index-(managedPage-1)*managedPageSize];if(!row)return;checked?managedSelectedRows.add(row.key):managedSelectedRows.delete(row.key);renderManagedAccounts();}
     function toggleManagedSelectAll(){const rows=managedRows(),allSelected=rows.length>0&&rows.every(r=>managedSelectedRows.has(r.key));rows.forEach(r=>allSelected?managedSelectedRows.delete(r.key):managedSelectedRows.add(r.key));renderManagedAccounts();}
     function selectManagedRow(index){const row=managedVisibleRows[index-(managedPage-1)*managedPageSize];if(row){selectedManagedKey=row.key;renderManagedAccounts();}}
-    function renderManagedLinkedNetworks(row){const box=document.getElementById('managedDetail');if(!box)return;const existing=box.querySelector('.managed-linked-networks');if(!row){existing?.remove();return;}const socials=Array.isArray(row.live?.socials)?row.live.socials:[];const signature=JSON.stringify([Boolean(row.live),socials.map(s=>[s.platform,s.network,s.type,s.username,s.status])]);if(existing?.dataset.networkSignature===signature)return;existing?.remove();const emptyText=row.live?'Aucun réseau social associé dans les données PR.Social.':'Chargement des réseaux liés…';const panel=document.createElement('section');panel.className='managed-linked-networks';panel.dataset.networkSignature=signature;panel.innerHTML=`<h4>Réseaux sociaux liés <span>${socials.length}</span></h4>${socials.length?`<div class="managed-linked-list">${socials.map(s=>{const network=canonicalPlatform(s.platform),status=String(s.status||'').toLowerCase(),label=status==='approved'?'Connecté':status==='pending'?'En attente':status||'Inconnu';return `<div class="managed-linked-row"><span class="managed-linked-icon">${platformIcon(network)}</span><span class="managed-linked-name"><b>${escapeActivityText(TASK_NAMES[network]||s.platform||'Réseau')}</b><small>${escapeActivityText(s.username?`@${s.username}`:'Identifiant indisponible')}</small></span><span class="managed-linked-state ${status==='approved'?'connected':status==='pending'?'pending':'other'}">${escapeActivityText(label)}</span></div>`;}).join('')}</div>`:`<p class="managed-linked-empty">${emptyText}</p>`}`;const anchor=box.querySelector('.managed-detail-chart')||box.querySelector('.managed-detail-buttons');if(anchor)box.insertBefore(panel,anchor);else box.appendChild(panel);}
+    let pendingBioLink={};
+    function renderManagedLinkedNetworks(row){
+      const box=document.getElementById('managedDetail');if(!box)return;
+      const existing=box.querySelector('.managed-linked-networks');
+      if(!row){existing?.remove();return;}
+      const socials=Array.isArray(row.live?.socials)?row.live.socials:[];
+      const igApproved=socials.filter(s=>canonicalPlatform(s.platform)==='instagram'&&String(s.status||'').toLowerCase()==='approved').length;
+      const pend=pendingBioLink[row.profile.name]||null;
+      const signature=JSON.stringify([row.profile.name,Boolean(row.live),socials.map(s=>[s.platform,s.network,s.type,s.username,s.status]),pend?.account_id||0,pend?.code||'']);
+      if(existing?.dataset.networkSignature===signature)return;
+      existing?.remove();
+      const emptyText=row.live?'Aucun réseau social associé dans les données PR.Social.':'Chargement des réseaux liés…';
+      const panel=document.createElement('section');
+      panel.className='managed-linked-networks';
+      panel.dataset.networkSignature=signature;
+      const safeProf=escapeActivityText(row.profile.name);
+      panel.innerHTML=`<h4>Réseaux sociaux liés <span>${socials.length} · IG ${igApproved}/500</span></h4>
+        ${socials.length?`<div class="managed-linked-list">${socials.map(s=>{const network=canonicalPlatform(s.platform),status=String(s.status||'').toLowerCase(),label=status==='approved'?'Connecté':status==='pending'?'En attente':status||'Inconnu';return `<div class="managed-linked-row"><span class="managed-linked-icon">${platformIcon(network)}</span><span class="managed-linked-name"><b>${escapeActivityText(TASK_NAMES[network]||s.platform||'Réseau')}</b><small>${escapeActivityText(s.username?`@${s.username}`:'Identifiant indisponible')}</small></span><span class="managed-linked-state ${status==='approved'?'connected':status==='pending'?'pending':'other'}">${escapeActivityText(label)}</span></div>`;}).join('')}</div>`:`<p class="managed-linked-empty">${emptyText}</p>`}
+        <div style="margin-top:10px;padding-top:8px;border-top:1px solid rgba(99,102,241,.28);display:grid;gap:6px">
+          <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+            <input id="igLinkInput" placeholder="@pseudo Instagram à lier (max 500)" style="flex:1;min-width:140px;padding:6px 8px;border-radius:8px;border:1px solid rgba(129,140,248,.4);background:rgba(15,23,42,.75);color:#f8fafc;font-size:12px" value="${escapeActivityText(pend?.username||'')}" />
+            <button type="button" class="btn-soft" style="padding:6px 10px;font-size:11.5px;border-radius:8px" data-profile="${safeProf}" onclick="startIgBioLink(this.dataset.profile)">+ Lier IG</button>
+          </div>
+          ${pend?.code?`<div style="padding:7px 9px;border-radius:8px;background:rgba(56,189,248,.12);border:1px solid rgba(56,189,248,.4);font-size:11.5px;color:#e0f2fe;display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap"><span>Code bio : <b>${escapeActivityText(pend.code)}</b> (@${escapeActivityText(pend.username)})</span><button type="button" class="btn-soft" style="padding:4px 9px;font-size:11px;border-radius:6px;background:#059669;color:#fff" data-profile="${safeProf}" onclick="verifyIgBioLink(this.dataset.profile)">Vérifier bio</button></div>`:''}
+          <details style="font-size:11.5px;color:#cbd5e1">
+            <summary style="cursor:pointer;color:#a5b4fc">Pool Cookies Instagram (jusqu'à 500 comptes)</summary>
+            <div style="margin-top:6px;display:grid;gap:6px">
+              <textarea id="igPoolText" rows="3" placeholder="1 par ligne : pseudo|sessionid=...; csrftoken=..." style="width:100%;padding:6px 8px;border-radius:8px;border:1px solid rgba(129,140,248,.35);background:rgba(15,23,42,.8);color:#f8fafc;font-size:11px;font-family:monospace"></textarea>
+              <button type="button" class="btn-soft" style="padding:6px 10px;font-size:11.5px;border-radius:8px" data-profile="${safeProf}" onclick="saveIgCookiePool(this.dataset.profile)">Enregistrer le pool IG</button>
+            </div>
+          </details>
+        </div>`;
+      const anchor=box.querySelector('.managed-detail-chart')||box.querySelector('.managed-detail-buttons');
+      if(anchor)box.insertBefore(panel,anchor);else box.appendChild(panel);
+    }
+    async function startIgBioLink(profileName){
+      const uname=(document.getElementById('igLinkInput')?.value||'').trim().replace(/^@+/,'');
+      if(!uname){showToast('Saisissez un pseudo Instagram.','error');return;}
+      try{
+        const res=await apiFetch('/api/accounts/'+encodeURIComponent(profileName)+'/socials/start-verify',{method:'POST',body:JSON.stringify({platform:'instagram',username:uname})});
+        pendingBioLink[profileName]={account_id:res.account_id,code:res.code,username:res.username||uname};
+        showToast('Code bio prêt : '+res.code+' — ajoutez-le dans la bio IG puis cliquez sur Vérifier bio.','success');
+        renderManagedAccounts();
+      }catch(e){showToast(e.message||'Erreur liaison Instagram','error');}
+    }
+    async function verifyIgBioLink(profileName){
+      const pend=pendingBioLink[profileName];
+      if(!pend){showToast('Lancez d’abord + Lier IG.','error');return;}
+      try{
+        await apiFetch('/api/accounts/'+encodeURIComponent(profileName)+'/socials/bio-verify',{method:'POST',body:JSON.stringify({account_id:pend.account_id,platform:'instagram',username:pend.username})});
+        delete pendingBioLink[profileName];
+        showToast('Compte Instagram @'+pend.username+' approuvé !','success');
+        await checkLive(profileName,true);
+      }catch(e){showToast(e.message||'Vérification bio refusée','error');}
+    }
+    async function saveIgCookiePool(profileName){
+      const raw=(document.getElementById('igPoolText')?.value||'').trim();
+      if(!raw){showToast('Collez au moins une ligne pseudo|cookies.','error');return;}
+      try{
+        const res=await apiFetch('/api/accounts/'+encodeURIComponent(profileName)+'/ig-pool',{method:'POST',body:JSON.stringify({raw_text:raw,replace:false})});
+        showToast('Pool Instagram enregistré : '+res.count+'/500 comptes.','success');
+      }catch(e){showToast(e.message||'Erreur enregistrement pool IG','error');}
+    }
     function updateManagedLiveStats(){
       const rows=managedRows(),active=cachedAccounts.reduce((sum,profile)=>{const socials=liveCache[profile.name]?.socials||[];return sum+new Set(socials.map(s=>`${canonicalPlatform(s.platform)}|${String(s.username||'').trim().toLowerCase()}`)).size;},0),suspended=rows.filter(row=>row.status==='suspended').length,secure=cachedAccounts.length?Math.round(cachedAccounts.filter(account=>account.jwt_valid).length/cachedAccounts.length*100):0;
       const activeEl=document.getElementById('managedActive'),suspendedEl=document.getElementById('managedSuspended'),securityEl=document.getElementById('managedSecurity');if(activeEl)activeEl.textContent=active.toLocaleString('fr-FR');if(suspendedEl)suspendedEl.textContent=suspended.toLocaleString('fr-FR');if(securityEl)securityEl.textContent=`${secure}%`;
@@ -2452,7 +2515,7 @@
       syncCaptureButtonMode();
       const pRes=document.getElementById('accProxyTestResult');if(pRes){pRes.textContent='';pRes.className='modal-inline-status';}
       document.getElementById('accProxy').value='';document.getElementById('accCf').value='';
-      document.getElementById('accIg').value='';document.getElementById('accTt').value='';
+      document.getElementById('accIg').value='';if(document.getElementById('accIgPool'))document.getElementById('accIgPool').value='';document.getElementById('accTt').value='';
       if(document.getElementById('accYt'))document.getElementById('accYt').value='';
       if(document.getElementById('accDailyCap'))document.getElementById('accDailyCap').value='';
       if(document.getElementById('accEnabled'))document.getElementById('accEnabled').checked=true;
@@ -2475,7 +2538,7 @@
       document.getElementById('accToken').value='';document.getElementById('accToken').placeholder='Laisser vide pour conserver le token actuel';
       document.getElementById('accToken').type='password';document.getElementById('accTokenRenewHelp').style.display='none';
       document.getElementById('accProxy').value=acc.proxy||'';document.getElementById('accCf').value='';
-      document.getElementById('accIg').value='';document.getElementById('accTt').value='';
+      document.getElementById('accIg').value='';if(document.getElementById('accIgPool'))document.getElementById('accIgPool').value='';document.getElementById('accTt').value='';
       if(document.getElementById('accYt'))document.getElementById('accYt').value='';
       if(document.getElementById('accDailyCap'))document.getElementById('accDailyCap').value=acc.daily_cap||'';
       if(document.getElementById('accEnabled'))document.getElementById('accEnabled').checked=acc.enabled!==false;
@@ -3113,10 +3176,10 @@
         return true;
       });
       const totalPages = Math.max(1, Math.ceil(list.length / pageSize));
-      curPage = Math.min(curPage, totalPages);
+      curPage = Math.max(1, Math.min(curPage, totalPages));
       const start = (curPage - 1) * pageSize;
-      const slice = list.slice(start, start + pageSize);
-      const end = start + slice.length;
+      const end = Math.min(list.length, start + pageSize);
+      const slice = list.slice(start, end);
       const countTxt = list.length
         ? `Affichage : ${start + 1} \u2013 ${end} sur ${list.length} compte${list.length > 1 ? 's' : ''}`
         : 'Affichage : 0 compte';
@@ -3201,10 +3264,15 @@
           if(!document.getElementById('accTt').value.trim())delete upd.tt_cookies;
           if(!(document.getElementById('accYt')?.value||'').trim())delete upd.yt_cookies;
           await api('/api/accounts/'+encodeURIComponent(editingAccountName),{method:'PUT',body:JSON.stringify(upd)});
+          const igPoolRaw=(document.getElementById('accIgPool')?.value||'').trim();
+          if(igPoolRaw){await api('/api/accounts/'+encodeURIComponent(editingAccountName)+'/ig-pool',{method:'POST',body:JSON.stringify({raw_text:igPoolRaw,replace:false})});}
           toast('Compte mis à jour avec succès.');
         }else{
           if(capturedAccountUserAgent)payload.user_agent=capturedAccountUserAgent;
           const result=await api('/api/accounts',{method:'POST',body:JSON.stringify(payload)});
+          const targetProf=result?.name||payload.name.trim();
+          const igPoolRaw=(document.getElementById('accIgPool')?.value||'').trim();
+          if(igPoolRaw&&targetProf){await api('/api/accounts/'+encodeURIComponent(targetProf)+'/ig-pool',{method:'POST',body:JSON.stringify({raw_text:igPoolRaw,replace:false})}).catch(()=>{});}
           capturedAccountUserAgent='';
           toast(result.renewed?`Token expire remplace pour le profil ${result.name}.`:'Compte enregistré et isolé avec succès.');
         }

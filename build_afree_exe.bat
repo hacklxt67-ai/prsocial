@@ -6,8 +6,8 @@ set "PROJECT_DIR=%~dp0"
 set "DIST_DIR=%PROJECT_DIR%dist"
 set "BUILD_DIR=%PROJECT_DIR%build\pyinstaller-afree"
 set "BUILD_PYTHON=%PROJECT_DIR%build_venv\Scripts\python.exe"
-set "TEMP=D:\Temp"
-set "TMP=D:\Temp"
+set "TEMP=E:\Temp"
+set "TMP=E:\Temp"
 
 cd /d "%PROJECT_DIR%"
 echo Building AFree Boost Pro PC single standalone EXE...

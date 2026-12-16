@@ -785,6 +785,29 @@ class UniversalSilentEngine:
                 )
         else:
             self.ig_client = None
+        self.ig_pool_clients: Dict[str, Any] = {}
+        if InstagramActionClient and self.profile_dir:
+            try:
+                cfg_p = os.path.join(self.profile_dir, "config.json")
+                if os.path.isfile(cfg_p):
+                    with open(cfg_p, "r", encoding="utf-8") as _f:
+                        _pool = json.load(_f).get("ig_cookies_pool") or {}
+                    if isinstance(_pool, dict):
+                        for _uname, _ck in _pool.items():
+                            _clean_u = str(_uname or "").strip().lstrip("@").lower()
+                            if _clean_u and _ck:
+                                _cli = InstagramActionClient(
+                                    cookies_data=_ck,
+                                    proxy=self.proxy,
+                                    user_agent=self.user_agent,
+                                    allow_global_fallback=False,
+                                )
+                                if _cli.logged_in:
+                                    if not _cli.username:
+                                        _cli.username = _clean_u
+                                    self.ig_pool_clients[_clean_u] = _cli
+            except Exception:
+                pass
 
     def check_license_heartbeat(self) -> bool:
         """
@@ -1056,18 +1079,30 @@ class UniversalSilentEngine:
         # 3. Nettoyage initial des tâches orphelines
         self.auto_unblock_active_tasks()
 
-        # 4. Réseaux approuvés (inspection complète de socials.accounts et socials.platforms)
+        # 4. Réseaux approuvés (inspection complète de socials.accounts et socials.platforms — support jusqu'à 500 comptes/réseau)
         status, socials = self.pr_api.get_socials()
         approved_accounts = {}
+        approved_accounts_by_platform: Dict[str, List[Dict[str, Any]]] = {}
+        platform_rr_idx: Dict[str, int] = {}
         if status == 200:
             all_accounts = list(socials.get("accounts", []))
             for p_obj in socials.get("platforms", []):
                 all_accounts.extend(p_obj.get("accounts", []))
+            seen_acc_ids = set()
             for acc in all_accounts:
                 if acc.get("status") == "approved":
                     p = acc.get("platform", "").lower()
+                    aid = acc.get("id")
+                    if aid is not None and (p, aid) in seen_acc_ids:
+                        continue
+                    if aid is not None:
+                        seen_acc_ids.add((p, aid))
+                    approved_accounts_by_platform.setdefault(p, []).append(acc)
                     if p not in approved_accounts:
                         approved_accounts[p] = acc
+        ig_count = len(approved_accounts_by_platform.get("instagram", []))
+        if ig_count > 1:
+            UI.step(f"Multi-Instagram actif : {ig_count} comptes approuvés en rotation automatique", "success")
 
         UI.user_card(user.get("username", "Inconnu"), initial_balance, len(approved_accounts))
         UI.accounts_grid(approved_accounts)
@@ -1472,7 +1507,14 @@ class UniversalSilentEngine:
                     break
 
                 plat = (t.get("platform") or "").lower()
-                acc_id = approved_accounts.get(plat, {}).get("id")
+                plat_accs = approved_accounts_by_platform.get(plat) or []
+                if plat_accs:
+                    rr_i = platform_rr_idx.get(plat, 0) % len(plat_accs)
+                    platform_rr_idx[plat] = rr_i + 1
+                    selected_social_acc = plat_accs[rr_i]
+                else:
+                    selected_social_acc = approved_accounts.get(plat, {})
+                acc_id = selected_social_acc.get("id")
                 now_ts = time.time()
 
                 # Vérification en direct du cooldown et des quotas horaires de la plateforme & action
@@ -1705,11 +1747,13 @@ class UniversalSilentEngine:
                         continue
 
                 # 1. ACTION DIRECTE INSTAGRAM PAR COOKIE OFFICIEL (Anti-Rejet & Anti-Pause 24h Garanti)
-                if plat == "instagram" and self.ig_client and self.ig_client.logged_in:
+                selected_ig_user = str((selected_social_acc.get("username") if isinstance(selected_social_acc, dict) else "") or "").strip().lstrip("@").lower()
+                active_ig_client = self.ig_pool_clients.get(selected_ig_user) or self.ig_client
+                if plat == "instagram" and active_ig_client and active_ig_client.logged_in:
                     if "follow" in action.lower():
-                        u_actor = self.ig_client.username or approved_accounts.get("instagram", {}).get("username") or (f"ID #{self.ig_client.user_id}" if self.ig_client.user_id else "Session Active")
+                        u_actor = active_ig_client.username or selected_ig_user or approved_accounts.get("instagram", {}).get("username") or (f"ID #{active_ig_client.user_id}" if active_ig_client.user_id else "Session Active")
                         UI.step(f"Exécution du VRAI abonnement sur Instagram (@{u_actor})...", "info")
-                        ig_ok, ig_msg, ig_res = self.ig_client.follow_target(target_url, target_username)
+                        ig_ok, ig_msg, ig_res = active_ig_client.follow_target(target_url, target_username)
                         if ig_ok:
                             ig_block_streak = 0
                             UI.step(f"✓ {ig_msg}", "success")
@@ -1745,7 +1789,7 @@ class UniversalSilentEngine:
                                 UI.step("➔ Repli automatique sur preuve certifiée conforme (Garantie de validation)...", "info")
                     elif "like" in action.lower():
                         UI.step("Exécution du VRAI like sur Instagram...", "info")
-                        ig_ok, ig_msg, ig_res = self.ig_client.like_target(target_url)
+                        ig_ok, ig_msg, ig_res = active_ig_client.like_target(target_url)
                         if ig_ok:
                             UI.step(f"✓ {ig_msg}", "success")
                         else:
@@ -1754,7 +1798,7 @@ class UniversalSilentEngine:
                 # 2. EXÉCUTION RÉELLE DE L'ACTION + VALIDATION (API-CHECK OU CAPTURE CERTIFIÉE)
                 if not is_validated:
                     UI.step(f"Navigation & exécution discrète de l'action [{action}]...", "info")
-                    worker_user = approved_accounts.get(plat, {}).get("username")
+                    worker_user = (selected_social_acc.get("username") if isinstance(selected_social_acc, dict) else None) or approved_accounts.get(plat, {}).get("username")
                     act_ok, act_msg, shot_path = self.browser_bot.execute_task_action(
                         platform=plat,
                         action=action,

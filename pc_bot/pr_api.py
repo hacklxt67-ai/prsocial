@@ -51,7 +51,8 @@ class PrSocialAPI:
     def request(self, method: str, path: str, json_data: Optional[Dict] = None, params: Optional[Dict] = None, timeout: int = 35, retries: int = 3) -> Tuple[int, Dict[str, Any]]:
         url = BASE_URL + path
         last_error = ""
-        for attempt in range(1, retries + 1):
+        max_attempts = max(1, int(retries or 1))
+        for attempt in range(1, max_attempts + 1):
             try:
                 resp = self.session.request(
                     method=method,
@@ -67,10 +68,15 @@ class PrSocialAPI:
                 return resp.status_code, data
             except requests.exceptions.RequestException as e:
                 last_error = str(e)
-                if attempt < retries:
-                    time.sleep(2.0)
+                # Drop stale keep-alive sockets (e.g. RemoteDisconnected) before retrying.
+                try:
+                    self.session.close()
+                except Exception:
+                    pass
+                if attempt < max_attempts:
+                    time.sleep(min(2.0, 0.7 * attempt))
                 continue
-        return 0, {"error": f"Erreur de connexion ({retries} tentatives): {last_error}"}
+        return 0, {"error": f"Erreur de connexion ({max_attempts} tentatives): {last_error}"}
 
     def get_me(self) -> Tuple[int, Dict[str, Any]]:
         return self.request("GET", "/auth/me")
@@ -78,9 +84,15 @@ class PrSocialAPI:
     def get_socials(self) -> Tuple[int, Dict[str, Any]]:
         return self.request("GET", "/profile/socials")
 
-    def get_available_tasks(self, platform: str, sort: str = "reward", limit: int = 50, page: int = 1) -> Tuple[int, Dict[str, Any]]:
-        params = {"platform": platform, "sort": sort, "limit": limit}
-        if page > 1:
+    def get_available_tasks(self, platform: str, sort: str = "reward", limit: int = 50, page: int = 1, after_id: Optional[int] = None, after_key: Optional[Any] = None, action: Optional[str] = None) -> Tuple[int, Dict[str, Any]]:
+        params: Dict[str, Any] = {"platform": platform, "sort": sort, "limit": limit}
+        if after_id is not None:
+            params["after_id"] = after_id
+        if after_key is not None:
+            params["after_key"] = after_key
+        if action and action != "all":
+            params["action"] = action
+        if page > 1 and after_id is None:
             params["page"] = page
         return self.request("GET", "/tasks/available", params=params)
 
@@ -166,4 +178,28 @@ class PrSocialAPI:
     def get_task_details(self, task_id: int) -> Tuple[int, Dict[str, Any]]:
         """Récupère les détails complets d'une tâche (incluant la completion et la raison du rejet ai_reason)."""
         return self.request("GET", f"/tasks/{task_id}")
+
+    def start_social_verify(self, platform: str, username: str) -> Tuple[int, Dict[str, Any]]:
+        """Démarre la liaison d'un compte social (retourne account_id et code bio)."""
+        return self.request(
+            "POST",
+            "/profile/socials/start-verify",
+            json_data={"platform": (platform or "").strip().lower(), "username": (username or "").strip().lstrip("@")},
+        )
+
+    def bio_verify_social(self, account_id: int, platform: str, username: str) -> Tuple[int, Dict[str, Any]]:
+        """Vérifie le code bio placé sur le profil social."""
+        return self.request(
+            "POST",
+            "/profile/socials/bio-verify",
+            json_data={
+                "account_id": int(account_id),
+                "platform": (platform or "").strip().lower(),
+                "username": (username or "").strip().lstrip("@"),
+            },
+        )
+
+    def cancel_social_verify(self, account_id: int) -> Tuple[int, Dict[str, Any]]:
+        """Annule une demande de liaison en attente."""
+        return self.request("DELETE", "/profile/socials/cancel-verify", json_data={"account_id": int(account_id)})
 
