@@ -2961,36 +2961,115 @@ def main():
                     raw_input_data = detected_clip
 
             if not raw_input_data:
-                print(f"  {ANSI.YELLOW}👉 Touchez la bulle de votre clavier ou faites un appui long -> Coller puis Entrée :{ANSI.RESET}")
+                print(f"  {ANSI.CYAN}Formats acceptés (1 ou plusieurs comptes, jusqu'à 500) :{ANSI.RESET}")
+                print(f"  {ANSI.GRAY}  • 1 cookie JSON ({{...}}) ou liste JSON ([{{...}}, ...]){ANSI.RESET}")
+                print(f"  {ANSI.GRAY}  • Plusieurs lignes ou séparés par virgule : pseudo|sessionid=...; csrftoken=...{ANSI.RESET}")
+                print(f"  {ANSI.YELLOW}👉 Collez vos cookies puis appuyez 2 fois sur Entrée (ligne vide pour valider) :{ANSI.RESET}")
                 collected = []
                 while True:
                     line = input()
+                    if line == "":
+                        break
                     collected.append(line)
                     joined = "\n".join(collected).strip()
-                    if "}" in joined or not joined.startswith("{") or line == "":
+                    if joined.startswith("{") and "}" in joined and joined.count("{") == joined.count("}"):
                         break
                 raw_input_data = "\n".join(collected).strip()
 
-            if raw_input_data:
-                m = re.search(r"\{[\s\S]*\}", raw_input_data)
-                clean_str = m.group(0) if m else raw_input_data
+            def _parse_cookie_entry(entry_txt: str):
+                txt = entry_txt.strip()
+                uname_hint = ""
+                if "|" in txt and not txt.startswith("{"):
+                    u_part, ck_part = txt.split("|", 1)
+                    uname_hint = u_part.strip().lstrip("@").lower()
+                    txt = ck_part.strip()
                 try:
-                    data = json.loads(clean_str)
+                    obj = json.loads(txt)
+                    if isinstance(obj, dict) and ("sessionid" in obj or "ds_user_id" in obj):
+                        return uname_hint, obj
                 except Exception:
-                    data = {}
-                    for part in raw_input_data.split(";"):
-                        if "=" in part:
-                            k, v = part.split("=", 1)
-                            data[k.strip()] = v.strip()
+                    pass
+                ck_dict = {}
+                for part in txt.split(";"):
+                    if "=" in part:
+                        k, v = part.split("=", 1)
+                        ck_dict[k.strip()] = v.strip()
+                if ck_dict and ("sessionid" in ck_dict or "ds_user_id" in ck_dict):
+                    return uname_hint, ck_dict
+                return uname_hint, None
 
-                if data and ("sessionid" in data or "ds_user_id" in data):
+            if raw_input_data:
+                parsed_entries = []
+                stripped = raw_input_data.strip()
+                try:
+                    top_json = json.loads(stripped)
+                except Exception:
+                    top_json = None
+
+                if isinstance(top_json, dict) and ("sessionid" in top_json or "ds_user_id" in top_json):
+                    parsed_entries.append(("", top_json))
+                elif isinstance(top_json, dict):
+                    for k, v in top_json.items():
+                        _, ck = _parse_cookie_entry(json.dumps(v) if isinstance(v, dict) else str(v))
+                        if ck:
+                            parsed_entries.append((str(k).strip().lstrip("@").lower(), ck))
+                elif isinstance(top_json, list):
+                    for item in top_json:
+                        _, ck = _parse_cookie_entry(json.dumps(item) if isinstance(item, dict) else str(item))
+                        if ck:
+                            parsed_entries.append(("", ck))
+                else:
+                    # Séparer par saut de ligne ou virgule (hors blocs JSON)
+                    chunks = []
+                    for ln in stripped.splitlines():
+                        ln = ln.strip()
+                        if not ln:
+                            continue
+                        if ln.startswith("{"):
+                            chunks.append(ln)
+                        else:
+                            for sub in ln.split(","):
+                                if sub.strip():
+                                    chunks.append(sub.strip())
+                    for ch in chunks:
+                        u_h, ck = _parse_cookie_entry(ch)
+                        if ck:
+                            parsed_entries.append((u_h, ck))
+
+                if parsed_entries:
+                    first_u, first_data = parsed_entries[0]
                     if not ig_client:
-                        ig_client = InstagramActionClient(data)
+                        ig_client = InstagramActionClient(first_data)
                     else:
-                        ig_client.set_cookies(data)
+                        ig_client.set_cookies(first_data)
+                    InstagramActionClient.save_cookies_to_file(first_data)
 
-                    InstagramActionClient.save_cookies_to_file(data)
-                    if ig_client.verify_session():
+                    # Sauvegarder aussi dans ig_cookies_pool de config.json
+                    pool_saved = {}
+                    for idx_p, (u_h, ck) in enumerate(parsed_entries[:500], 1):
+                        key_name = u_h or str(ck.get("ds_user_id") or f"ig_{idx_p}").lower()
+                        pool_saved[key_name] = ck
+                    try:
+                        cfg_files = [
+                            os.path.join(os.getcwd(), "social_bot_data", "config.json"),
+                            os.path.join(os.path.expanduser("~"), "social_bot_data", "config.json"),
+                            os.path.join(os.getcwd(), "config.json"),
+                        ]
+                        for cpath in cfg_files:
+                            if os.path.exists(cpath):
+                                with open(cpath, "r", encoding="utf-8") as cf:
+                                    c_obj = json.load(cf)
+                                existing_pool = c_obj.get("ig_cookies_pool") if isinstance(c_obj.get("ig_cookies_pool"), dict) else {}
+                                existing_pool.update(pool_saved)
+                                c_obj["ig_cookies_pool"] = dict(list(existing_pool.items())[:500])
+                                with open(cpath, "w", encoding="utf-8") as cf:
+                                    json.dump(c_obj, cf, indent=2, ensure_ascii=False)
+                    except Exception:
+                        pass
+
+                    if len(parsed_entries) > 1:
+                        print(f"\n  {ANSI.GREEN}{ANSI.BOLD}✅ {len(pool_saved)} comptes Instagram enregistrés dans le Pool (saut de ligne / virgule) !{ANSI.RESET}")
+                    elif ig_client.verify_session():
                         if not ig_client.username:
                             try:
                                 st_s, s_data = client.get_socials()
@@ -3010,7 +3089,7 @@ def main():
                     else:
                         print(f"\n  {ANSI.GREEN}✅ Cookies Instagram enregistrés dans social_bot_data/instagram_cookies.json !{ANSI.RESET}")
                 else:
-                    print(f"\n  {ANSI.RED}❌ Format invalide. Assurez-vous d'avoir cliqué sur 'EXPORTER COOKIES INSTAGRAM' dans l'APK.{ANSI.RESET}")
+                    print(f"\n  {ANSI.RED}❌ Format invalide. Collez un cookie JSON ou pseudo|sessionid=...; csrftoken=... (séparés par ligne ou virgule).{ANSI.RESET}")
             else:
                 print(f"\n  {ANSI.GRAY}Annulé.{ANSI.RESET}")
             input(f"\n  Appuyez sur {ANSI.BOLD}Entrée{ANSI.RESET} pour revenir au menu...")
